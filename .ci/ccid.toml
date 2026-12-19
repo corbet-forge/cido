@@ -1,0 +1,53 @@
+schema = 1
+project = "cido"
+
+[render]
+render_schema = 3
+
+# The one job below gives the verdict of every commit (schema 3 runs only verdict jobs per commit; a workflow holds verdict jobs only).
+# Formatting, Clippy with warnings denied and the unit tests of every member of the workspace, and the release hook's syntax.
+[verdict]
+jobs = ["verify"]
+
+[checks.test]
+kind = "cargo"
+workspace = true
+
+[checks.release-hook-syntax]
+kind = "commands"
+commands = [["bash", "-n", ".ci/release-build-celler.sh"], ["bash", "-n", ".ci/release-build-cellertools.sh"]]
+
+[jobs.verify]
+scheduler = "forgejo"
+runs_on = "linux"
+checks = ["test", "release-hook-syntax"]
+workflow = "ci"
+command = ["ccid:run-declared-checks"]
+
+# This repository releases third-party software we must compile: celler (celler-cache/celler, the Nix cache server and
+# client the fleet runs), unpatched, compiled from one pinned upstream commit (celler/upstream.toml) when a release is
+# dispatched, never on a commit. The release is two static Linux programs (x86_64, musl: cellerd and celler) plus SHA256SUMS.
+[checks.celler-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-celler.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CCID_RELEASE_*
+cache = false
+
+[release.celler]
+kind = "binary"
+version = "celler/pyproject.toml"
+platforms = ["linux-x86_64"]
+build = ["celler-release-build"]
+
+# The program of this repository, cellertools, is released the same way: one static Linux program (x86_64, musl) plus SHA256SUMS,
+# compiled from the commit the release is dispatched on, never on a commit of its own.
+[checks.cellertools-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-cellertools.sh"]]
+cache = false
+
+[release.cellertools]
+kind = "binary"
+version = "cellertools/Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["cellertools-release-build"]

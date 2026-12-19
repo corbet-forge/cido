@@ -1,0 +1,67 @@
+# cido
+
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
+The outputs letter of the forge family `cid`: the stores that build outputs wait in, and the software that feeds and
+keeps them. This letter holds the packages below.
+
+| Package | Kind | What |
+|---|---|---|
+| [`cellertools`](cellertools/) | program | `cellertools`, one binary with the operational tools around a Celler cache: `bootstrap`, `push`, `mirrorpush`, `fleetsync`, `fleetmirror` (see below) |
+| [`celler/`](celler/) | third-party release | [Celler](https://github.com/celler-cache/celler) (Apache-2.0), the Nix binary cache server and client, compiled unpatched from one pinned upstream commit and released as two static programs |
+
+## cellertools: operating a Celler cache
+
+One binary, five subcommands. Every setting is a flag or an environment variable; nothing names a machine, a cache or a
+publisher of ours. The tools call `celler`, `nix-store`, `nix` and `curl` from `PATH`, as the shell scripts they replace did.
+
+| Command | What it does |
+|---|---|
+| `cellertools bootstrap --url URL --token-file FILE --caches FILE [--cafile PEM] [--instance NAME] [--wait SECONDS]` | Makes a Celler server hold exactly the caches of a JSON list (`{"caches": [{"name", "public", "retentionDays", "priority", "keyName": {"<instance>": "<key name>"}}]}`): creates a missing cache with a server-side keypair, reconfigures visibility, retention and priority only when they differ, never deletes, waits for the API, and fails with `DRIFT` when a cache signs under another key name than the one declared for `--instance`. The token needs the permissions create-cache, configure-cache and configure-cache-retention. |
+| `cellertools push SERVER:CACHE PATH...` | `celler push` that retries a transient failure: `PUSH_ATTEMPTS` tries (4), `PUSH_BACKOFF` seconds before the second (20, then three times as long before each later one). After the last failure it exits with `PUSH_FAIL_STATUS` (default 0: a result cache is an accelerator, a warning names the paths). `CELLER` names the client. |
+| `cellertools mirrorpush SERVER:CACHE < roots` | Pushes the closures of the store paths on stdin over a slow, lossy line in two tiers: small paths (up to `MIRROR_SMALL_MAX_MIB`, 64) in one batch with up to `MIRROR_SMALL_ATTEMPTS` (3) attempts of `MIRROR_SMALL_TIMEOUT` (3600 s); the others one `celler push` each, smallest first, `MIRROR_BIG_JOBS` (2) at once, `MIRROR_BIG_ATTEMPTS` (2) attempts of `MIRROR_BIG_TIMEOUT` (7200 s) each. `CELLER` and `NIX_STORE` name the programs. Exit: 0 all landed, 1 something did not, 2 no roots. |
+| `cellertools fleetsync` | Realizes and pushes the retained roots of a signed deployment set (the stable set's targets, the sets promoted before it up to `RETAIN_SETS`, the pins) when they changed or once a day, then fails unless the cache serves every path of every closure. Environment: `STATE`, `CELLER_URL`, `CELLER_NAME`, `CACHE`, `ORIGIN` (the publisher's origin: `channels/stable.json`, `promotions/`, `releases/`), `PINS`, `RETAIN_SETS`, `CREDENTIALS_DIRECTORY` (holds `push-token`). |
+| `cellertools fleetmirror` | Pushes the stable set's targets for `MIRROR_HOSTS` (a JSON array) and the last publication's request (`SPOOL/request`) to a second cache, then fails unless that cache serves every path of their closures. Environment: `STATE`, `MIRROR_URL`, `MIRROR_NAME`, `MIRROR_HOSTS`, `CACHE`, `ORIGIN`, `SPOOL`, `CREDENTIALS_DIRECTORY`; `CELLERTOOLS_MIRROR_PUSH` names another program for the push (default: this binary's `mirrorpush`). |
+
+Exit statuses follow the shell scripts these replace: 127 for a missing required setting, the status of the failing program
+when `celler`, `nix-store` or `curl` fails, 2 for usage.
+
+```sh
+cargo test -p cellertools
+```
+
+One difference from the shell scripts: the retained lists and the ids derived from them are sorted bytewise (the C locale), where the scripts used the locale of the unit.
+
+A release is the product `cellertools` (`[release.cellertools]` in `.ci/ccid.toml`): dispatch the workflow `release-cellertools` on `main`. It builds one static x86_64 Linux program (musl) from the commit, `cellertools-v<version>-x86_64-unknown-linux-musl`, beside `SHA256SUMS`, in the release tagged `cellertools-v<version>`; the version is the one in `cellertools/Cargo.toml`.
+
+The tests run the real binary against stub programs and a fake server; none of them touches a real cache.
+
+## celler: the Nix cache server, unpatched
+
+Upstream publishes no binaries, so this repository compiles its exact source and publishes the result as a release.
+Celler runs here without patches. Nothing is compiled on a commit; a deployment takes the released files by version
+and checksum.
+
+| File | What it holds |
+|---|---|
+| `celler/upstream.toml` | The upstream repository and one exact commit. The release build fetches that commit and refuses anything else (a branch or a tag is never trusted). |
+| `celler/pyproject.toml` | The release number. This is not a Python project: it is the one file a release table can read a version from. Upstream's own version stays at 0.1.0, so the number is ours and rises by one step in the commit that moves the pin. |
+| `.ci/release-build-celler.sh` | The release build: fetch the pinned commit, compile, check the result. |
+
+### How a release is cut
+
+A release is the product `celler` (`[release.celler]` in `.ci/ccid.toml`). Dispatch the workflow `release-celler` on
+`main`. It builds two static x86_64 Linux programs (musl, linked by the toolchain's own `rust-lld`), `cellerd` (the
+server) and `celler` (the client), checks that each is static, holds no build path and starts, and publishes them as
+`cellerd-v<version>-x86_64-unknown-linux-musl` and `celler-v<version>-x86_64-unknown-linux-musl` beside `SHA256SUMS`,
+in the release tagged `celler-v<version>`.
+
+The release build needs a Rust toolchain with the `x86_64-unknown-linux-musl` target, a C compiler, `git` and `file`.
+
+### How to move the pin
+
+Change `commit` in `celler/upstream.toml` and `version` in `celler/pyproject.toml` together in one commit (the version
+rises by one step: a release number is used once), then dispatch the release. The build stops if the version in
+`celler/pyproject.toml` is not the version the release run asks for.
