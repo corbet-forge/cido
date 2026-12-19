@@ -1,0 +1,458 @@
+//! `fleetsync` and `fleetmirror` against stub `celler`, the mirror pusher, `nix-store`, `nix` and `curl` (the cases of the
+//! contract test of the shell jobs). The fixtures are a publisher origin with a signed stable set, a promotion journal and older
+//! releases, pin files and a publication request, all synthetic.
+
+mod common;
+use base64::Engine;
+use common::{run, stub, Outcome};
+use serde_json::{json, Value};
+use sha2::Digest;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const LOCAL: &str = "local";
+const REMOTE: &str = "remote";
+
+struct Case {
+    root: tempfile::TempDir,
+    n: usize,
+}
+
+struct Ran {
+    o: Outcome,
+    calls: String,
+}
+
+fn set_file(path: &Path, id: &str, hosts: Value) {
+    let payload = json!({"deploymentSetId": id, "deploymentSet": {"hosts": hosts}}).to_string();
+    let doc = json!({"payload": base64::engine::general_purpose::STANDARD.encode(payload)});
+    fs::write(path, doc.to_string()).unwrap();
+}
+
+impl Case {
+    fn new() -> Case {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        stub(&bin, "curl", "printf 'curl %s\\n' \"$*\" >> \"$CALLS\"\n");
+        stub(
+            &bin,
+            "celler",
+            "printf 'celler %s\\n' \"$*\" >> \"$CALLS\"\n",
+        );
+        stub(&bin, "celler-mirror-push", "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\n");
+        // nix-store -r P: fails for a path listed in $FIX/unrealizable; nix-store -qR P: P and the lines of $FIX/closure/<name of P>
+        stub(
+            &bin,
+            "nix-store",
+            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+        );
+        // nix path-info -r --store URL P: everything the cache serves ($FIX/have)
+        stub(
+            &bin,
+            "nix",
+            "printf 'nix %s\\n' \"$*\" >> \"$CALLS\"\ncat \"$FIX/have\"\n",
+        );
+        let mut c = Case { root, n: 0 };
+        c.fixture();
+        c
+    }
+
+    fn fix(&self) -> PathBuf {
+        self.root.path().join("fix")
+    }
+
+    fn fixture(&mut self) {
+        let fix = self.fix();
+        let _ = fs::remove_dir_all(&fix);
+        for d in [
+            "closure",
+            "origin/channels",
+            "origin/promotions",
+            "origin/releases",
+            "pins",
+            "spool",
+            "state",
+            "cred",
+        ] {
+            fs::create_dir_all(fix.join(d)).unwrap();
+        }
+        fs::write(fix.join("cred/push-token"), "token\n").unwrap();
+        fs::write(fix.join("unrealizable"), "").unwrap();
+        set_file(
+            &fix.join("origin/channels/stable.json"),
+            "sha256:aaa",
+            json!({"h1": {"target": "/nix/store/1-h1"}, "h2": {"boot": {"target": "/nix/store/2-h2"}, "note": {"target": "not-a-store-path"}}}),
+        );
+        for f in [
+            "00000000000000000003-aaa.json",
+            "00000000000000000002-bbb.json",
+            "00000000000000000001-ccc.json",
+        ] {
+            fs::write(fix.join("origin/promotions").join(f), "").unwrap();
+        }
+        set_file(
+            &fix.join("origin/releases/bbb.json"),
+            "sha256:bbb",
+            json!({"h1": {"target": "/nix/store/3-old"}, "h2": {"target": "/nix/store/2-h2"}}),
+        );
+        fs::write(fix.join("pins/a"), "/nix/store/4-pin\n").unwrap();
+        fs::write(fix.join("pins/b"), "garbage\n").unwrap();
+        fs::write(fix.join("closure/1-h1"), "/nix/store/5-dep\n").unwrap();
+        fs::write(
+            fix.join("have"),
+            ["1-h1", "2-h2", "3-old", "4-pin", "5-dep", "9-req"]
+                .iter()
+                .map(|n| format!("/nix/store/{n}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    fn run(&mut self, command: &str, extra: &[(&str, &str)]) -> Ran {
+        self.n += 1;
+        let fix = self.fix();
+        let calls = self.root.path().join(format!("calls{}", self.n));
+        fs::write(&calls, "").unwrap();
+        let s = |p: &str| fix.join(p).to_string_lossy().into_owned();
+        let mut env: Vec<(&str, String)> = vec![
+            ("FIX", fix.to_string_lossy().into_owned()),
+            ("CALLS", calls.to_string_lossy().into_owned()),
+            ("CREDENTIALS_DIRECTORY", s("cred")),
+            ("STATE", s("state")),
+            ("CACHE", "fleet".into()),
+            ("CELLER_URL", "http://127.0.0.1:8080".into()),
+            ("CELLER_NAME", LOCAL.into()),
+            ("ORIGIN", s("origin")),
+            ("PINS", s("pins")),
+            ("RETAIN_SETS", "2".into()),
+            ("MIRROR_URL", "https://mirror.example".into()),
+            ("MIRROR_NAME", REMOTE.into()),
+            ("MIRROR_HOSTS", "[\"h1\"]".into()),
+            ("SPOOL", s("spool")),
+            ("CELLERTOOLS_MIRROR_PUSH", "celler-mirror-push".into()),
+        ];
+        for (k, v) in extra {
+            env.retain(|(name, _)| name != k);
+            env.push((k, (*v).to_owned()));
+        }
+        let o = run(&[command], &env, Some(&self.root.path().join("bin")), "");
+        Ran {
+            o,
+            calls: fs::read_to_string(&calls).unwrap(),
+        }
+    }
+
+    fn state(&self, name: &str) -> String {
+        fs::read_to_string(self.fix().join("state").join(name)).unwrap_or_default()
+    }
+}
+
+fn has(hay: &str, needle: &str) {
+    assert!(hay.contains(needle), "expected: {needle}\n--- in:\n{hay}");
+}
+fn hasnt(hay: &str, needle: &str) {
+    assert!(
+        !hay.contains(needle),
+        "unexpected: {needle}\n--- in:\n{hay}"
+    );
+}
+
+// ── sync ──
+
+#[test]
+fn sync_first_pass_pushes_stable_the_pin_and_the_set_before_it() {
+    let mut c = Case::new();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    has(
+        &r.calls,
+        "curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:8080/fleet/nix-cache-info",
+    );
+    has(
+        &r.calls,
+        &format!("celler login {LOCAL} http://127.0.0.1:8080 token"),
+    );
+    has(&r.calls, &format!("celler push -j 3 --ignore-upstream-cache-filter {LOCAL}:fleet /nix/store/1-h1 /nix/store/2-h2 /nix/store/4-pin /nix/store/3-old"));
+    has(
+        &r.o.out,
+        "celler-fleet-sync: pushed 4 roots (stable sha256:aaa, 1 from older sets)",
+    );
+    has(&r.o.out, "celler-fleet-sync: all roots complete");
+    has(
+        &r.o.err,
+        &format!(
+            "celler-fleet-sync: pin {}/pins/b is not a store path",
+            c.fix().display()
+        ),
+    );
+    hasnt(&r.calls, "ccc");
+    assert_eq!(
+        c.state("required"),
+        "/nix/store/1-h1\n/nix/store/2-h2\n/nix/store/4-pin\n"
+    );
+    assert_eq!(c.state("history"), "/nix/store/3-old\n");
+    has(&r.calls, "nix --extra-experimental-features nix-command path-info -r --store http://127.0.0.1:8080/fleet /nix/store/1-h1");
+    // the id is the sha256 of required and history, as sha256sum of `cat required history` gives it
+    let id = c.state("last-id");
+    let mut digest = String::new();
+    for b in
+        sha2::Sha256::digest(format!("{}{}", c.state("required"), c.state("history")).as_bytes())
+    {
+        digest.push_str(&format!("{b:02x}"));
+    }
+    assert_eq!(id, digest);
+    assert!(!c.state("journal").is_empty());
+}
+
+#[test]
+fn sync_the_same_set_within_a_day_pushes_nothing_but_still_checks() {
+    let mut c = Case::new();
+    assert_eq!(c.run("fleetsync", &[]).o.code, 0);
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    hasnt(&r.calls, "celler push");
+    has(
+        &r.o.out,
+        "the retained set is unchanged (stable sha256:aaa) and was pushed ",
+    );
+    has(&r.o.out, "all roots complete");
+}
+
+#[test]
+fn sync_older_sets_beyond_the_journal_and_an_older_path_that_does_not_realize() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("unrealizable"), "/nix/store/3-old\n").unwrap();
+    let r = c.run("fleetsync", &[("RETAIN_SETS", "3")]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    has(
+        &r.o.err,
+        "celler-fleet-sync: note: the promoted set ccc has no release file",
+    );
+    has(
+        &r.o.err,
+        "celler-fleet-sync: note: the older set's /nix/store/3-old does not realize; not pushed",
+    );
+    has(
+        &r.o.out,
+        "pushed 3 roots (stable sha256:aaa, 1 from older sets)",
+    );
+}
+
+#[test]
+fn sync_a_dependency_the_cache_does_not_serve_fails_and_is_named() {
+    let mut c = Case::new();
+    let have = fs::read_to_string(c.fix().join("have"))
+        .unwrap()
+        .replace("/nix/store/5-dep\n", "");
+    fs::write(c.fix().join("have"), have).unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1);
+    has(
+        &r.o.err,
+        "celler-fleet-sync: 1 paths of /nix/store/1-h1 are missing from the cache",
+    );
+    has(&c.state("missing"), "/nix/store/5-dep");
+}
+
+#[test]
+fn sync_a_stable_set_without_an_id_or_without_an_artifact() {
+    let mut c = Case::new();
+    set_file(
+        &c.fix().join("origin/channels/stable.json"),
+        "",
+        json!({"h1": {"target": "/nix/store/1-h1"}}),
+    );
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1);
+    has(&r.o.err, "celler-fleet-sync: the stable set has no id");
+    c.fixture();
+    set_file(
+        &c.fix().join("origin/channels/stable.json"),
+        "sha256:aaa",
+        json!({}),
+    );
+    fs::remove_file(c.fix().join("pins/a")).unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1);
+    has(
+        &r.o.err,
+        "celler-fleet-sync: the stable set names no artifact",
+    );
+}
+
+#[test]
+fn sync_a_required_path_that_does_not_realize_fails_the_run() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("unrealizable"), "/nix/store/2-h2\n").unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_ne!(r.o.code, 0);
+    hasnt(&r.calls, "celler push");
+}
+
+#[test]
+fn sync_fails_where_the_shell_failed_a_missing_setting_or_credentials_directory() {
+    let mut c = Case::new();
+    for var in [
+        "STATE",
+        "CELLER_URL",
+        "CELLER_NAME",
+        "CACHE",
+        "ORIGIN",
+        "PINS",
+        "RETAIN_SETS",
+    ] {
+        let r = c.run("fleetsync", &[(var, "")]);
+        assert_eq!(r.o.code, 127, "{var} empty");
+        has(&r.o.err, &format!("{var}: parameter null or not set"));
+        hasnt(&r.calls, "curl");
+    }
+}
+
+#[test]
+fn sync_the_publisher_without_a_stable_set_fails() {
+    let mut c = Case::new();
+    fs::remove_file(c.fix().join("origin/channels/stable.json")).unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_ne!(r.o.code, 0);
+    hasnt(&r.calls, "celler push");
+}
+
+// ── mirror ──
+
+#[test]
+fn mirror_no_mirrored_host_means_nothing_to_push_and_no_login() {
+    let mut c = Case::new();
+    let r = c.run("fleetmirror", &[("MIRROR_HOSTS", "[]")]);
+    assert_eq!(r.o.code, 0);
+    has(&r.o.out, "nothing to push");
+    assert!(r.calls.is_empty());
+}
+
+#[test]
+fn mirror_pushes_the_targets_of_the_hosts_and_the_request_paths() {
+    let mut c = Case::new();
+    fs::write(
+        c.fix().join("spool/request"),
+        "/nix/store/9-req\nrev 1234\n/nix/store/8-gone\n",
+    )
+    .unwrap();
+    fs::write(c.fix().join("unrealizable"), "/nix/store/8-gone\n").unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    has(
+        &r.calls,
+        "curl -fsS --max-time 5 -o /dev/null https://mirror.example/fleet/nix-cache-info",
+    );
+    has(
+        &r.calls,
+        &format!("celler login {REMOTE} https://mirror.example token"),
+    );
+    has(&r.calls, &format!("celler-mirror-push {REMOTE}:fleet"));
+    assert_eq!(
+        fs::read_to_string(c.fix().join("mirror-push.stdin")).unwrap(),
+        "/nix/store/1-h1\n/nix/store/9-req\n"
+    );
+    has(
+        &r.o.err,
+        "celler-fleet-mirror: note: the requested /nix/store/8-gone does not realize; not pushed",
+    );
+    has(
+        &r.o.out,
+        "celler-fleet-mirror: pushed 2 roots (pass 1, /nix/store/9-req)",
+    );
+    has(&r.o.out, "celler-fleet-mirror: all mirrored roots complete");
+    has(&r.calls, "nix --extra-experimental-features nix-command path-info -r --store https://mirror.example/fleet /nix/store/1-h1");
+    hasnt(&r.calls, "2-h2");
+    // unchanged within a day: no push
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    hasnt(&r.calls, "celler-mirror-push");
+    has(&r.o.out, "celler-fleet-mirror: unchanged and pushed ");
+}
+
+#[test]
+fn mirror_a_dependency_the_mirror_does_not_serve_fails() {
+    let mut c = Case::new();
+    let have = fs::read_to_string(c.fix().join("have"))
+        .unwrap()
+        .replace("/nix/store/5-dep\n", "");
+    fs::write(c.fix().join("have"), have).unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 1);
+    has(
+        &r.o.err,
+        "celler-fleet-mirror: 1 paths of /nix/store/1-h1 are missing from the",
+    );
+}
+
+#[test]
+fn mirror_the_stable_set_names_nothing_for_the_hosts() {
+    let mut c = Case::new();
+    let r = c.run("fleetmirror", &[("MIRROR_HOSTS", "[\"h9\"]")]);
+    assert_eq!(r.o.code, 1);
+    has(
+        &r.o.err,
+        "celler-fleet-mirror: the stable set names no artifact for [\"h9\"]",
+    );
+}
+
+#[test]
+fn mirror_a_request_replaced_during_a_pass_gets_another_pass() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("spool/request"), "/nix/store/9-req\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(c.fix().join("have"), format!("{have}/nix/store/6-new\n")).unwrap();
+    // the stub pusher replaces the request while it runs: the next pass sees a new request and pushes again
+    stub(
+        &c.root.path().join("bin"),
+        "celler-mirror-push",
+        "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\nn=$(grep -c '^celler-mirror-push' \"$CALLS\")\n[ \"$n\" -gt 1 ] || printf '/nix/store/9-req\\n/nix/store/6-new\\n' > \"$SPOOL/request\"\n",
+    );
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    assert_eq!(
+        r.calls.matches("celler-mirror-push mirror").count()
+            + r.calls.matches("celler-mirror-push remote").count(),
+        2,
+        "{}",
+        r.calls
+    );
+    has(&r.o.out, "a newer mirror request arrived during pass 1");
+    has(&r.o.out, "(pass 2, /nix/store/9-req)");
+    assert_eq!(
+        fs::read_to_string(c.fix().join("mirror-push.stdin")).unwrap(),
+        "/nix/store/1-h1\n/nix/store/6-new\n/nix/store/9-req\n"
+    );
+}
+
+#[test]
+fn mirror_production_path_the_binarys_own_mirrorpush_pushes_the_closure_with_home_the_state() {
+    let mut c = Case::new();
+    let bin = c.root.path().join("bin");
+    // celler records its arguments, its HOME and what it reads on stdin; nix-store also answers `-q --size` (every path small)
+    stub(&bin, "celler", "printf 'celler %s home=%s\\n' \"$*\" \"$HOME\" >> \"$CALLS\"\ncase \"$1\" in push) cat >> \"$FIX/celler-push.stdin\" ;; esac\n");
+    stub(
+        &bin,
+        "nix-store",
+        "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\" ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do echo 1000; done ;;\n  *) exit 2 ;;\nesac\n",
+    );
+    // CELLERTOOLS_MIRROR_PUSH empty = unset: the binary calls itself
+    let r = c.run("fleetmirror", &[("CELLERTOOLS_MIRROR_PUSH", "")]);
+    assert_eq!(r.o.code, 0, "{}\n{}", r.o.err, r.calls);
+    let state = c.fix().join("state").to_string_lossy().into_owned();
+    has(
+        &r.calls,
+        &format!("celler login {REMOTE} https://mirror.example token home={state}"),
+    );
+    has(&r.calls, &format!("celler push -j 4 --no-closure --ignore-upstream-cache-filter --stdin {REMOTE}:fleet home={state}"));
+    assert_eq!(
+        fs::read_to_string(c.fix().join("celler-push.stdin")).unwrap(),
+        "/nix/store/1-h1\n/nix/store/5-dep\n"
+    );
+    has(
+        &r.o.out,
+        "celler-mirror-push: 1 roots, closure of 2 paths: 2 small",
+    );
+    has(&r.o.out, "celler-fleet-mirror: all mirrored roots complete");
+}

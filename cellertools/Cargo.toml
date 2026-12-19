@@ -1,0 +1,32 @@
+[package]
+name = "cellertools"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Operational tools around a Celler Nix binary cache: bootstrap of the declared caches, push with retry, a two-tier push over a slow line, and the sync and mirror jobs of a fleet"
+
+[[bin]]
+name = "cellertools"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+base64 = "0.23"
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3"
+# a TLS server with a self-signed certificate, for the test of --cafile
+rcgen = "0.14"
+rustls = "0.23"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"

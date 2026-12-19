@@ -1,0 +1,501 @@
+//! The two jobs that keep a Celler cache complete for a signed deployment set: `fleetsync` (the retained roots pushed to the
+//! local cache) and `fleetmirror` (the closures some hosts read first pushed to a second cache). Replace the scripts
+//! `celler-fleet-sync.sh` and `celler-fleet-mirror.sh`; every setting is an environment variable, as before.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::setfile::{set_id, set_targets, SetError};
+use crate::util::{
+    capture, comm_only_first, env_nonempty, env_required, lines_text, mapfile_lines, run,
+    run_quiet, run_silent, sha256_hex, sort_unique, status_code, terminated_lines, Fail, Res,
+    EXPANSION_ERROR,
+};
+
+const SYNC: &str = "celler-fleet-sync";
+const MIRROR: &str = "celler-fleet-mirror";
+const DAY: i64 = 86400;
+
+/// A command with the state directory as HOME (the client keeps its login there).
+fn tool(state: &Path, prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    c.env("HOME", state);
+    c
+}
+
+fn jq_fail(e: SetError) -> Fail {
+    eprintln!("{}", e.msg);
+    Fail(e.code)
+}
+
+fn write(path: &Path, text: &str) -> Res<()> {
+    fs::write(path, text).map_err(|e| {
+        eprintln!("{}: {e}", path.display());
+        Fail(1)
+    })
+}
+
+/// A state file moved into place (`mv -f`).
+fn replace(from: &Path, to: &Path) -> Res<()> {
+    fs::rename(from, to).map_err(|e| {
+        eprintln!("{}: {e}", to.display());
+        Fail(1)
+    })
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The API may still be coming up (the unit starts beside a restart of the server): wait up to 60 s before the first request.
+fn wait_api(state: &Path, url: &str, cache: &str, who: &str) -> Res<()> {
+    let target = format!("{url}/{cache}/nix-cache-info");
+    for _ in 0..30 {
+        if run(tool(state, "curl").args(["-fsS", "--max-time", "5", "-o", "/dev/null", &target]))
+            == 0
+        {
+            return Ok(());
+        }
+        sleep(Duration::from_secs(2));
+    }
+    eprintln!("{who}: the Celler API does not answer on {url}");
+    Err(Fail(1))
+}
+
+/// `celler login NAME URL "$(cat "$CREDENTIALS_DIRECTORY/push-token")"`. The token goes in the argument list as it always did
+/// (the client takes it there); an unreadable token file is a message and an empty token, as with `cat` inside `$(...)`.
+fn login(state: &Path, name: &str, url: &str) -> Res<()> {
+    let dir = std::env::var("CREDENTIALS_DIRECTORY").map_err(|_| {
+        eprintln!("CREDENTIALS_DIRECTORY: unbound variable");
+        Fail(EXPANSION_ERROR)
+    })?;
+    let file = format!("{dir}/push-token");
+    let token = match fs::read(&file) {
+        Ok(b) => String::from_utf8_lossy(&b)
+            .trim_end_matches('\n')
+            .to_owned(),
+        Err(e) => {
+            eprintln!("cat: {file}: {e}");
+            String::new()
+        }
+    };
+    match run_quiet(tool(state, "celler").args(["login", name, url, &token])) {
+        0 => Ok(()),
+        rc => Err(Fail(rc)),
+    }
+}
+
+fn read_state(path: &Path) -> String {
+    fs::read_to_string(path)
+        .map(|s| s.trim_end_matches('\n').to_owned())
+        .unwrap_or_default()
+}
+
+/// Seconds since the file was last written, and 0 as its time when it does not exist (`stat -c %Y ... || echo 0`).
+fn age_of(path: &Path) -> i64 {
+    let stamp = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    now() - stamp
+}
+
+/// Is every path of the closure of `root` served by `store`? Prints what is missing; the number of paths missing.
+fn missing_from(
+    state: &Path,
+    who: &str,
+    store: &str,
+    root: &str,
+    files: (&str, &str),
+    log: Option<&Path>,
+    what: &str,
+) -> Res<usize> {
+    let (rc, out) = capture(tool(state, "nix-store").args(["-qR", root]));
+    if rc != 0 {
+        return Err(Fail(rc));
+    }
+    let mut want = mapfile_lines(&out);
+    want.sort();
+    write(&state.join(files.0), &lines_text(&want))?;
+    let mut cmd = tool(state, "nix");
+    cmd.args([
+        "--extra-experimental-features",
+        "nix-command",
+        "path-info",
+        "-r",
+        "--store",
+        store,
+        root,
+    ])
+    .stderr(Stdio::null());
+    let (_, out) = capture(&mut cmd);
+    let mut have = mapfile_lines(&out);
+    have.sort();
+    write(&state.join(files.1), &lines_text(&have))?;
+    let missing = comm_only_first(&want, &have);
+    if let Some(log) = log {
+        if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(log) {
+            let _ = f.write_all(lines_text(&missing).as_bytes());
+        }
+    }
+    if !missing.is_empty() {
+        eprintln!(
+            "{who}: {} paths of {root} are missing from the {what}",
+            missing.len()
+        );
+    }
+    Ok(missing.len())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// fleetsync
+
+pub fn run_fleetsync() -> i32 {
+    match fleetsync() {
+        Ok(()) => 0,
+        Err(Fail(c)) => c,
+    }
+}
+
+/// Keep a Celler cache complete for a signed deployment set and bounded to what is retained.
+///
+/// The retained roots: every store target the signed stable set names (wherever it sits in the set), the sets promoted before
+/// it (up to RETAIN_SETS sets with stable, from the publisher's promotion journal) and the package pins. A changed root set is
+/// realized and pushed (upstream-signed paths too: the cache must hold the WHOLE closure); an unchanged one is pushed again
+/// once a day, which refreshes the cache's retention clock. Then every path of every closure of stable and the pins must be
+/// served by the cache, else the run fails; an older set that no longer realizes is only a note.
+///
+/// Environment: STATE (state directory, also HOME: the retained lists, the last pushed id), CELLER_URL (the Celler API),
+/// CELLER_NAME (the name the server gets in the client's login), CACHE (the cache to push to and check), ORIGIN (the publisher's
+/// origin: channels/stable.json, promotions/<generation>-<hex>.json, releases/<hex>.json), PINS (a directory of pin files, each
+/// holding one store path in its first line), RETAIN_SETS (how many signed sets are retained, stable included),
+/// CREDENTIALS_DIRECTORY (holds push-token, as systemd gives it). Commands used from PATH: celler, curl, nix-store, nix.
+fn fleetsync() -> Res<()> {
+    let state_s = env_required(SYNC, "STATE")?;
+    let url = env_required(SYNC, "CELLER_URL")?;
+    let name = env_required(SYNC, "CELLER_NAME")?;
+    let cache = env_required(SYNC, "CACHE")?;
+    let origin = env_required(SYNC, "ORIGIN")?;
+    let pins = env_required(SYNC, "PINS")?;
+    let retain = env_required(SYNC, "RETAIN_SETS")?;
+    let state = PathBuf::from(&state_s);
+
+    wait_api(&state, &url, &cache, SYNC)?;
+    login(&state, &name, &url)?;
+    let stable = format!("{origin}/channels/stable.json");
+    let stable_id = set_id(&stable).map_err(jq_fail)?;
+    if stable_id.is_empty() {
+        eprintln!("{SYNC}: the stable set has no id");
+        return Err(Fail(1));
+    }
+    write(&state.join("required.next"), "")?;
+    write(&state.join("history.next"), "")?;
+    let mut required = set_targets(&stable, "[]").map_err(jq_fail)?;
+    if required.is_empty() {
+        eprintln!("{SYNC}: the stable set names no artifact");
+        return Err(Fail(1));
+    }
+    // the package pins: the first line of every plain file, a store path
+    let mut pin_names: Vec<String> = fs::read_dir(&pins)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    pin_names.sort();
+    for pin_name in pin_names {
+        let pin = format!("{pins}/{pin_name}");
+        if !fs::metadata(&pin).map(|m| m.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&pin) else {
+            continue;
+        };
+        let Some(end) = text.find('\n') else { continue }; // `read` fails on a first line without a newline
+        let p = &text[..end];
+        if p.starts_with("/nix/store/") {
+            required.push(p.to_owned());
+        } else {
+            eprintln!("{SYNC}: pin {pin} is not a store path");
+        }
+    }
+    // the promotion journal (promotions/<20-digit generation>-<set hex>.json, newest first): the sets promoted before stable,
+    // distinct, up to RETAIN_SETS sets with stable
+    let promotions = format!("{origin}/promotions");
+    let mut journal: Vec<String> = match fs::read_dir(&promotions) {
+        Ok(d) => d
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".json"))
+            .collect(),
+        Err(e) => {
+            eprintln!("find: {promotions}: {e}");
+            return Err(Fail(1));
+        }
+    };
+    journal.sort_by(|a, b| b.cmp(a));
+    write(&state.join("journal"), &lines_text(&journal))?;
+    let mut history: Vec<String> = Vec::new();
+    let mut kept: i64 = 1;
+    let mut seen = format!(" {stable_id} ");
+    let limit: Option<i64> = retain.trim().parse().ok();
+    for record in &journal {
+        let Some(limit) = limit else {
+            eprintln!("[: {retain}: integer expression expected");
+            break;
+        };
+        if kept >= limit {
+            break;
+        }
+        let hex = record.split_once('-').map(|(_, h)| h).unwrap_or(record);
+        let hex = hex.strip_suffix(".json").unwrap_or(hex);
+        if seen.contains(&format!(" sha256:{hex} ")) {
+            continue;
+        }
+        seen = format!("{seen} sha256:{hex} ");
+        let release = format!("{origin}/releases/{hex}.json");
+        if fs::File::open(&release).is_err() {
+            eprintln!("{SYNC}: note: the promoted set {hex} has no release file");
+            continue;
+        }
+        history.extend(set_targets(&release, "[]").map_err(jq_fail)?);
+        kept += 1;
+    }
+    let required = sort_unique(required);
+    let history: Vec<String> = comm_only_first(&sort_unique(history), &required);
+    write(&state.join("required.next"), &lines_text(&required))?;
+    write(&state.join("history.sorted"), &lines_text(&history))?;
+    replace(&state.join("required.next"), &state.join("required"))?;
+    replace(&state.join("history.sorted"), &state.join("history"))?;
+    let _ = fs::remove_file(state.join("history.next"));
+
+    let id = sha256_hex(format!("{}{}", lines_text(&required), lines_text(&history)).as_bytes());
+    let last = read_state(&state.join("last-id"));
+    let age = age_of(&state.join("last-id"));
+    if id != last || age > DAY {
+        for r in &required {
+            match run_quiet(tool(&state, "nix-store").args(["-r", r])) {
+                0 => {}
+                rc => return Err(Fail(rc)),
+            }
+        }
+        let mut roots = required.clone();
+        // an older set is best effort: a path this store no longer holds and cannot substitute is dropped with a note
+        for r in &history {
+            if run_silent(tool(&state, "nix-store").args(["-r", r])) == 0 {
+                roots.push(r.clone());
+            } else {
+                eprintln!("{SYNC}: note: the older set's {r} does not realize; not pushed");
+            }
+        }
+        let target = format!("{name}:{cache}");
+        match run(tool(&state, "celler")
+            .args(["push", "-j", "3", "--ignore-upstream-cache-filter", &target])
+            .args(&roots))
+        {
+            0 => {}
+            rc => return Err(Fail(rc)),
+        }
+        write(&state.join("last-id"), &id)?;
+        println!(
+            "{SYNC}: pushed {} roots (stable {stable_id}, {} from older sets)",
+            roots.len(),
+            history.len()
+        );
+    } else {
+        println!(
+            "{SYNC}: the retained set is unchanged (stable {stable_id}) and was pushed {age}s ago"
+        );
+    }
+
+    // completeness of stable and the pins, as the cache serves them
+    let mut missing = 0;
+    write(&state.join("missing"), "")?;
+    let store = format!("{url}/{cache}");
+    for r in &required {
+        missing += missing_from(
+            &state,
+            SYNC,
+            &store,
+            r,
+            ("want", "have"),
+            Some(&state.join("missing")),
+            "cache",
+        )?;
+    }
+    if missing != 0 {
+        return Err(Fail(1));
+    }
+    println!("{SYNC}: all roots complete");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// fleetmirror
+
+pub fn run_fleetmirror() -> i32 {
+    match fleetmirror() {
+        Ok(()) => 0,
+        Err(Fail(c)) => c,
+    }
+}
+
+/// The command that pushes to the mirror: CELLERTOOLS_MIRROR_PUSH when set (a program that takes SERVER:CACHE and reads the
+/// store paths on stdin), else this program's own `mirrorpush`.
+fn mirror_push_command(state: &Path, target: &str) -> Command {
+    match env_nonempty("CELLERTOOLS_MIRROR_PUSH") {
+        Some(program) => {
+            let mut c = tool(state, &program);
+            c.arg(target);
+            c
+        }
+        None => {
+            let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cellertools"));
+            let mut c = tool(state, &me.to_string_lossy());
+            c.args(["mirrorpush", target]);
+            c
+        }
+    }
+}
+
+fn push_with_stdin(cmd: &mut Command, input: &str) -> i32 {
+    cmd.stdin(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return crate::util::spawn_failure(&crate::util::prog_name(cmd), &e),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    match child.wait() {
+        Ok(st) => status_code(st),
+        Err(_) => 1,
+    }
+}
+
+/// Push to a second Celler (the mirror) the closures of the hosts that read it first.
+///
+/// Its roots: the store targets the signed stable set names for MIRROR_HOSTS, plus the request file of the last publication
+/// (SPOOL/request: store paths, best effort). A changed root set is pushed through the two-tier pusher (the store paths arrive
+/// on stdin); an unchanged one is pushed again once a day. A request that replaces the request file during a pass gets another
+/// pass (three at most). Then every path of every root's closure must be served by the mirror, else the run fails.
+///
+/// Environment: STATE, MIRROR_URL (the mirror's Celler API, without the cache), MIRROR_NAME (the name the mirror gets in the
+/// client's login), MIRROR_HOSTS (a JSON array of the host names whose targets are mirrored; `[]` = nothing to push), CACHE (the
+/// cache on the mirror), ORIGIN, SPOOL (the directory of the publication's request file), CREDENTIALS_DIRECTORY.
+fn fleetmirror() -> Res<()> {
+    let state_s = env_required(MIRROR, "STATE")?;
+    let mirror = env_required(MIRROR, "MIRROR_URL")?;
+    let name = env_required(MIRROR, "MIRROR_NAME")?;
+    let hosts = env_required(MIRROR, "MIRROR_HOSTS")?;
+    let cache = env_required(MIRROR, "CACHE")?;
+    let origin = env_required(MIRROR, "ORIGIN")?;
+    let spool = env_required(MIRROR, "SPOOL")?;
+    let state = PathBuf::from(&state_s);
+
+    if hosts == "[]" {
+        println!("{MIRROR}: no host reads the mirror (MIRROR_HOSTS is empty): nothing to push");
+        return Ok(());
+    }
+    wait_api(&state, &mirror, &cache, MIRROR)?;
+    login(&state, &name, &mirror)?;
+    let request = PathBuf::from(format!("{spool}/request"));
+    let request_id = || {
+        fs::read(&request)
+            .ok()
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default()
+    };
+    let stable = format!("{origin}/channels/stable.json");
+    let target = format!("{name}:{cache}");
+    let mut roots: Vec<String> = Vec::new();
+    // a pass per request seen at its start: a publication that replaced the request during the push is picked up by the next
+    // pass (three at most; the 30-minute run covers the rest)
+    for pass in 1..=3 {
+        let seen = request_id();
+        // as `mapfile < <(...)` does: a failing read of the set shows as an empty list
+        roots = set_targets(&stable, &hosts).unwrap_or_else(|e| {
+            eprintln!("{}", e.msg);
+            Vec::new()
+        });
+        if roots.is_empty() {
+            eprintln!("{MIRROR}: the stable set names no artifact for {hosts}");
+            return Err(Fail(1));
+        }
+        for r in &roots {
+            match run_quiet(tool(&state, "nix-store").args(["-r", r])) {
+                0 => {}
+                rc => return Err(Fail(rc)),
+            }
+        }
+        // the last publication's request: best effort (a path this store no longer holds and cannot substitute from the local
+        // Celler is dropped with a note)
+        if let Ok(bytes) = fs::read(&request) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            for r in terminated_lines(&text) {
+                if !r.starts_with("/nix/store/") {
+                    continue;
+                }
+                if run_silent(tool(&state, "nix-store").args(["-r", r])) == 0 {
+                    roots.push(r.to_owned());
+                } else {
+                    eprintln!("{MIRROR}: note: the requested {r} does not realize; not pushed");
+                }
+            }
+        }
+        let pushed = lines_text(&sort_unique(roots.clone()));
+        let id = sha256_hex(pushed.as_bytes());
+        let last_id = state.join("mirror-last-id");
+        let last = read_state(&last_id);
+        let age = age_of(&last_id);
+        if id != last || age > DAY {
+            match push_with_stdin(&mut mirror_push_command(&state, &target), &pushed) {
+                0 => {}
+                rc => return Err(Fail(rc)),
+            }
+            write(&last_id, &id)?;
+            let first = fs::read_to_string(&request)
+                .map(|t| t.split('\n').next().unwrap_or("").to_owned())
+                .unwrap_or_else(|_| "no request".to_owned());
+            println!(
+                "{MIRROR}: pushed {} roots (pass {pass}, {first})",
+                roots.len()
+            );
+        } else {
+            println!("{MIRROR}: unchanged and pushed {age}s ago");
+        }
+        if request_id() == seen {
+            break;
+        }
+        println!("{MIRROR}: a newer mirror request arrived during pass {pass}");
+    }
+    let mut missing = 0;
+    let store = format!("{mirror}/{cache}");
+    for r in &roots {
+        missing += missing_from(
+            &state,
+            MIRROR,
+            &store,
+            r,
+            ("mirror-want", "mirror-have"),
+            None,
+            "mirror",
+        )?;
+    }
+    if missing != 0 {
+        return Err(Fail(1));
+    }
+    println!("{MIRROR}: all mirrored roots complete");
+    Ok(())
+}
