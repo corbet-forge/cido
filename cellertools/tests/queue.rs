@@ -620,11 +620,12 @@ fn existing_queue_mode() {
     f.check("existing-queue-mode", &sdir, &o);
 }
 
-/// C2.2: no file matching `request-*.json` exists in the queue before the
-/// rename. The stub `nix-store` runs at that point (after the temp
-/// descriptor is written, before the rename) and lists the queue.
+/// The GC root is added before the temp descriptor is written: the stub
+/// `nix-store` runs first and lists the queue, and at that point there is
+/// no `.request.*.tmp` and no `request-*.json`. After a success the request
+/// file is in place.
 #[test]
-fn no_request_file_before_the_rename() {
+fn descriptor_written_after_the_gc_root() {
     let f = Fixture::new();
     let sdir = f.scenario("tmp-window", MAIN_TARGETS);
     let queue = sdir.join("queue");
@@ -675,8 +676,19 @@ exit 0
         "a request-*.json existed before the rename: {line}"
     );
     assert!(
-        line.contains(".request."),
-        "temp descriptor not listed: {line}"
+        !line.contains(".request."),
+        "the temp descriptor existed before the GC root: {line}"
+    );
+    let names: Vec<String> = fs::read_dir(sdir.join("queue"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("request-") && n.ends_with(".json")),
+        "no request file after a success: {names:?}"
     );
 }
 

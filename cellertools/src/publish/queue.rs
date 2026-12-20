@@ -16,11 +16,13 @@
 //! failure exits 1 with the old stderr lines (the bad-200 jq texts are one
 //! line of our own, see `read_expected_base`).
 //!
-//! The temp descriptor is written last before its rename and removed on
-//! every failure path. Without `unsafe` and without a new crate no signal
-//! handler can be installed, so SIGHUP/SIGINT/SIGTERM cannot be trapped
-//! the way the old `trap ... EXIT HUP INT TERM` did; the window is the
-//! write-to-rename span only (see the report).
+//! The request id is computed in memory, the GC root is added under that
+//! id, and only then is the temp descriptor written and renamed. The temp
+//! is removed on every failure path, and a root added before a failed
+//! write is removed again. Without `unsafe` and without a new crate no
+//! signal handler can be installed, so SIGHUP/SIGINT/SIGTERM cannot be
+//! trapped the way the old `trap ... EXIT HUP INT TERM` did; the window is
+//! the write-to-rename span only (see the report).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -35,7 +37,8 @@ use base64::engine::DecodePaddingMode;
 use base64::Engine;
 
 use crate::publish::descriptor::{
-    is_partial, is_sha256_id, read_targets, target_hosts, target_planes, write_descriptor,
+    descriptor_text, is_partial, is_sha256_id, read_targets, target_hosts, target_planes,
+    write_request_file,
 };
 use crate::publish::json::parse;
 use crate::publish::lease;
@@ -462,10 +465,11 @@ pub fn run_queue(args: &[String]) -> i32 {
         BaseOutcome::Fail | BaseOutcome::FailMessage => return 1,
     };
     println!("NIXDEPLOY_BASE_CAPTURED base={base}");
-    // 7. Descriptor into the temp name (never matches `request-*.json`).
+    // 7. Descriptor text and its id, in memory (nothing on disk yet). The
+    // temp name never matches `request-*.json`.
     let tmp = queue.join(format!(".request.{}.tmp", std::process::id()));
     let tmp_s = tmp.to_string_lossy().into_owned();
-    let Some(request_id) = write_descriptor(
+    let Some((request_id, text)) = descriptor_text(
         &tmp_s,
         &targets_store,
         &base,
@@ -473,10 +477,10 @@ pub fn run_queue(args: &[String]) -> i32 {
         &descriptor_hosts,
         &descriptor_planes,
     ) else {
-        let _ = fs::remove_file(&tmp);
         return 1;
     };
-    // 8. GC root.
+    // 8. GC root, named by the id, before the temp descriptor exists: a kill
+    // in this span strands no temp file.
     let root = gcroots.join(format!("{request_id}-targets"));
     let mut store_cmd = Command::new("nix-store");
     store_cmd
@@ -488,10 +492,14 @@ pub fn run_queue(args: &[String]) -> i32 {
         .stdin(Stdio::null());
     let store_ok = store_cmd.status().map(|s| s.success()).unwrap_or(false);
     if !store_ok {
-        let _ = fs::remove_file(&tmp);
         return 1;
     }
-    // 9. Collision / rename.
+    // 9. Temp descriptor (mode 0444), then the collision check and rename.
+    if !write_request_file(&tmp_s, &text) {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&root);
+        return 1;
+    }
     let dest = queue.join(format!("{request_id}.json"));
     if lexists(&dest) {
         let same = fs::read(&tmp)

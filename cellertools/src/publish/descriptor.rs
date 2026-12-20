@@ -173,7 +173,7 @@ pub fn run_descriptor(args: &[String]) -> i32 {
 }
 
 /// The old `nixdeploy_write_descriptor` without its stdout line: writes the request (mode 0444) and returns its id.
-/// `None` is the old bare `return 1` (nothing on stderr, except the non-ASCII refusal). `queue` calls it too.
+/// `None` is the old bare `return 1` (nothing on stderr, except the non-ASCII refusal). `descriptor` calls it.
 pub(crate) fn write_descriptor(
     output: &str,
     targets: &str,
@@ -182,6 +182,36 @@ pub(crate) fn write_descriptor(
     hosts: &str,
     planes: &str,
 ) -> Option<String> {
+    let (request_id, text) =
+        descriptor_text(output, targets, expected_base, built_at, hosts, planes)?;
+    if !write_request_file(output, &text) {
+        return None;
+    }
+    Some(request_id)
+}
+
+/// Writes the request text to `output` and sets mode 0444; `false` when the
+/// file cannot be written (nothing else is done then).
+pub(crate) fn write_request_file(output: &str, text: &str) -> bool {
+    if fs::write(output, text).is_err() {
+        return false;
+    }
+    let _ = fs::set_permissions(output, fs::Permissions::from_mode(0o444));
+    true
+}
+
+/// The request's id and its full text (the sorted body with `requestId`
+/// added, one trailing newline), computed without touching the disk. The
+/// id depends on the body alone, so `queue` can name its GC root before the
+/// file exists. `None` for the same refusals as [`write_descriptor`].
+pub(crate) fn descriptor_text(
+    output: &str,
+    targets: &str,
+    expected_base: &str,
+    built_at: &str,
+    hosts: &str,
+    planes: &str,
+) -> Option<(String, String)> {
     // The old checks, each a bare `return 1` with nothing on stderr (review fix 3).
     let prefix = format!("{}/", store_root());
     if !targets.starts_with(&prefix) {
@@ -229,11 +259,7 @@ pub(crate) fn write_descriptor(
     let mut full = body;
     full.set("requestId", Json::Str(request_id.clone()));
     let text = format!("{}\n", full.pretty_sorted());
-    if fs::write(output, text).is_err() {
-        return None;
-    }
-    let _ = fs::set_permissions(output, fs::Permissions::from_mode(0o444));
-    Some(request_id)
+    Some((request_id, text))
 }
 
 pub(crate) fn read_targets(path: &str) -> Result<Json, i32> {
