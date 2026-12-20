@@ -553,8 +553,8 @@ fn lease_owner_trailing_space_differs() {
 }
 
 /// Fix 2: an owner file that exists but cannot be read compares as empty,
-/// which gives the third message. A directory in place of the file cannot be
-/// read as a file (unreadable for any user, root included).
+/// which gives the third message. The record is a regular file with mode 000;
+/// root can still read it, so the test proves nothing there and returns early.
 #[test]
 fn lease_unreadable_owner_reads_as_empty() {
     use std::os::unix::fs::PermissionsExt;
