@@ -18,7 +18,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const STABLE_URL: &str = "https://rollout.invalid/stable.json";
-const BUILT_AT: &str = "2026-08-12T08:00:00Z";
+const BUILT_AT: &str = "2001-08-12T08:00:00Z";
 const GOOD_PAYLOAD: &str =
     "eyJkZXBsb3ltZW50U2V0SWQiOiJzaGEyNTY6Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyJ9";
 const BAD_PAYLOAD: &str = "eyJkZXBsb3ltZW50U2V0SWQiOiJzaGEyNTY6bm90LXZhbGlkIn0=";

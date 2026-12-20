@@ -3,10 +3,10 @@ exit=1
 --- stderr
 nixdeploy-build: the Celler push failed
 --- calls
-celler push -j 3 --ignore-upstream-cache-filter srv:fleet /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b /nix/store/cccccccccccccccccccccccccccccccc-pkg-c xdg=<CONFIG>
+celler push -j 3 --ignore-upstream-cache-filter cache-a:fleet /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b /nix/store/cccccccccccccccccccccccccccccccc-pkg-c xdg=<CONFIG>
 env: CALL_LOG STUB_VERIFY_FAIL STUB_CELLER_RC XDG_CONFIG_HOME STUB_CONFIG_PATHS CONFIG_COPY STUB_BUILD_OUT STUB_ARCHIVE_JSON PATH
 --- config begin
-[servers.srv]
+[servers.cache-a]
 endpoint = "http://cache.invalid:8080"
 token-file = "<WORK>/celler.token"
 --- config end

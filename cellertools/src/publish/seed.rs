@@ -1,5 +1,5 @@
 //! `seed`: the old `fleet_celler_client` + `fleet_celler_seed` (fleet-build.sh).
-//! Archives the locked flake inputs of a commit into the srv Celler cache. It
+//! Archives the locked flake inputs of a commit into the fleet Celler cache. It
 //! never blocks a publication: without a push token it is a note and exit 0.
 //! The paths come from the `path` values of the flake archive JSON at any depth
 //! (the old `jq -r '.. | .path? // empty'`), sorted unique, and are pushed with
@@ -12,7 +12,7 @@
 
 use std::process::Command;
 
-use crate::publish::realized::{take_batch, ConfigFailure, PushConfig};
+use crate::publish::realized::{parse_cache, take_batch, ConfigFailure, PushConfig};
 use crate::util::{capture, run_timeout_signal};
 
 /// The `xargs` command-line budget: a push call's argv (the `timeout 1800`
@@ -143,8 +143,14 @@ pub fn run_seed(args: &[String]) -> i32 {
     let token_file = option(args, "--token-file");
     let client = option(args, "--client");
     let installable = option(args, "--client-installable");
-    let (Some(flake), Some(url), Some(token_file)) = (flake, url, token_file) else {
-        eprintln!("usage: cellertools seed --flake REF --url URL --token-file PATH [--client PATH | --client-installable INSTALLABLE]");
+    let cache = option(args, "--cache");
+    let (Some(flake), Some(url), Some(token_file), Some(cache)) = (flake, url, token_file, cache)
+    else {
+        eprintln!("usage: cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH | --client-installable INSTALLABLE]");
+        return 2;
+    };
+    let Some((server, _cache_name)) = parse_cache(cache) else {
+        eprintln!("usage: cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH | --client-installable INSTALLABLE]");
         return 2;
     };
 
@@ -158,7 +164,7 @@ pub fn run_seed(args: &[String]) -> i32 {
         return 1;
     };
 
-    let config = match PushConfig::new(url, token_file) {
+    let config = match PushConfig::new(server, url, token_file) {
         Ok(c) => c,
         Err(ConfigFailure::Config) => return 1,
         Err(ConfigFailure::TempDir) => return 1,
@@ -186,13 +192,7 @@ pub fn run_seed(args: &[String]) -> i32 {
     // exits 0; 123 when any batch exits 1-125 (a batch timeout at 124 counts
     // here, and the later batches still run); 124 when a batch exits 255 (no
     // later batch runs); 125 when a batch is killed by a signal.
-    let fixed: Vec<&str> = vec![
-        "push",
-        "-j",
-        "3",
-        "--ignore-upstream-cache-filter",
-        "srv:fleet",
-    ];
+    let fixed: Vec<&str> = vec!["push", "-j", "3", "--ignore-upstream-cache-filter", cache];
     let base: usize =
         TIMEOUT_WORDS + fixed.iter().map(|a| a.len() + 1).sum::<usize>() + client.len() + 1;
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();

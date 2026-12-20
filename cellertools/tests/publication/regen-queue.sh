@@ -40,7 +40,7 @@ export QUEUE_STUB_LOG="$log"
 # --- stubs ------------------------------------------------------------------
 cat > "$bin/date" <<'EOF'
 #!/bin/sh
-printf '2026-08-12T08:00:00Z\n'
+printf '2001-08-12T08:00:00Z\n'
 EOF
 
 cat > "$bin/nix" <<'EOF'

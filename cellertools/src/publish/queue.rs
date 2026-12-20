@@ -536,7 +536,7 @@ mod tests {
     fn utc_format_known_instants() {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(format_utc(1_786_521_600), "2026-08-12T08:00:00Z");
+        assert_eq!(format_utc(997_603_200), "2001-08-12T08:00:00Z");
         assert_eq!(format_utc(1_735_689_599), "2024-12-31T23:59:59Z");
         assert_eq!(format_utc(4_102_444_800), "2100-01-01T00:00:00Z");
     }

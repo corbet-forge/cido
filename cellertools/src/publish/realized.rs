@@ -1,6 +1,6 @@
 //! `push-realized`: the old `fleet_celler_realized` (fleet-build-phases.sh) with
 //! the reader of `fleet_realized_path`. Pushes every realized closure into the
-//! Celler cache `srv:fleet` under the writer lease, then reads them back the way
+//! fleet Celler cache named by `--cache` under the writer lease, then reads them back the way
 //! a consumer does. The push token is named by file in a private client
 //! configuration and never appears on a command line. The `celler` client is run
 //! directly: no retry, and a failed push is a failure (unlike the `push`
@@ -33,8 +33,26 @@ pub struct PushConfig {
     dir: PathBuf,
 }
 
+/// Split a `--cache SERVER:CACHE` value into its two parts, or `None` when it
+/// is malformed: no colon, an empty part, or a character outside
+/// `[A-Za-z0-9._-]` in either part (a third colon fails this rule too).
+pub fn parse_cache(value: &str) -> Option<(&str, &str)> {
+    let (server, cache) = value.split_once(':')?;
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    };
+    if valid(server) && valid(cache) {
+        Some((server, cache))
+    } else {
+        None
+    }
+}
+
 impl PushConfig {
-    pub fn new(url: &str, token_file: &str) -> Result<PushConfig, ConfigFailure> {
+    pub fn new(server: &str, url: &str, token_file: &str) -> Result<PushConfig, ConfigFailure> {
         let base = std::env::var("TMPDIR")
             .ok()
             .filter(|v| !v.is_empty())
@@ -51,7 +69,7 @@ impl PushConfig {
                         return Err(ConfigFailure::Config);
                     }
                     let text = format!(
-                        "[servers.srv]\nendpoint = \"{url}\"\ntoken-file = \"{token_file}\"\n"
+                        "[servers.{server}]\nendpoint = \"{url}\"\ntoken-file = \"{token_file}\"\n"
                     );
                     let file = celler_dir.join("config.toml");
                     if fs::write(&file, text).is_err() {
@@ -147,10 +165,15 @@ pub fn run_push_realized(args: &[String]) -> i32 {
     let token_file = option(args, "--token-file");
     let client = option(args, "--client");
     let lock_owner = option(args, "--lock-owner");
-    let (Some(results), Some(url), Some(token_file), Some(client)) =
-        (results, url, token_file, client)
+    let cache = option(args, "--cache");
+    let (Some(results), Some(url), Some(token_file), Some(client), Some(cache)) =
+        (results, url, token_file, client, cache)
     else {
-        eprintln!("usage: cellertools push-realized --results FILE --url URL --token-file PATH --client PATH [--lock-owner VALUE]");
+        eprintln!("usage: cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]");
+        return 2;
+    };
+    let Some((server, cache_name)) = parse_cache(cache) else {
+        eprintln!("usage: cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]");
         return 2;
     };
 
@@ -190,7 +213,7 @@ pub fn run_push_realized(args: &[String]) -> i32 {
     // Creating the private configuration: a failure to write it counts as a
     // failed push; a failure to create the temp directory itself is exit 1
     // with no message (the old `mktemp -d ... || return 1`).
-    let config = match PushConfig::new(url, token_file) {
+    let config = match PushConfig::new(server, url, token_file) {
         Ok(c) => c,
         Err(ConfigFailure::Config) => {
             eprintln!("{PROG}: the Celler push failed");
@@ -203,7 +226,7 @@ pub fn run_push_realized(args: &[String]) -> i32 {
         .arg("-j")
         .arg("3")
         .arg("--ignore-upstream-cache-filter")
-        .arg("srv:fleet")
+        .arg(cache)
         .args(&paths)
         .env("XDG_CONFIG_HOME", config.dir());
     let push_rc = run(&mut cmd);
@@ -217,7 +240,7 @@ pub fn run_push_realized(args: &[String]) -> i32 {
     verify
         .arg("path-info")
         .arg("--store")
-        .arg(format!("{url}/fleet"))
+        .arg(format!("{url}/{cache_name}"))
         .arg("-r")
         .args(&paths);
     if run_quiet(&mut verify) != 0 {
@@ -233,14 +256,38 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn cache_option_shape() {
+        assert_eq!(parse_cache("cache-a:fleet"), Some(("cache-a", "fleet")));
+        assert_eq!(
+            parse_cache("a.b_c-d:E.F_g-h9"),
+            Some(("a.b_c-d", "E.F_g-h9"))
+        );
+        assert_eq!(parse_cache("fleet"), None);
+        assert_eq!(parse_cache(":fleet"), None);
+        assert_eq!(parse_cache("cache-a:"), None);
+        assert_eq!(parse_cache(":"), None);
+        assert_eq!(parse_cache(""), None);
+        assert_eq!(parse_cache("a:b:c"), None);
+        assert_eq!(parse_cache("a b:c"), None);
+        assert_eq!(parse_cache("a:c/d"), None);
+        assert_eq!(parse_cache("a:b@c"), None);
+    }
+
+    #[test]
     fn the_private_config_directory_is_0700_from_its_creation() {
-        let config =
-            PushConfig::new("http://cache.invalid:8080", "/nonexistent/token").expect("config");
+        let config = PushConfig::new("cache-a", "http://cache.invalid:8080", "/nonexistent/token")
+            .expect("config");
         let mode = fs::metadata(config.dir())
             .expect("metadata")
             .permissions()
             .mode()
             & 0o7777;
         assert_eq!(mode, 0o700, "mode {mode:o}");
+        let text =
+            fs::read_to_string(config.dir().join("celler").join("config.toml")).expect("config");
+        assert!(
+            text.starts_with("[servers.cache-a]\n"),
+            "config names the cache server:\n{text}"
+        );
     }
 }

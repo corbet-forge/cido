@@ -3,6 +3,18 @@
 # publication functions (fleet_celler_realized, fleet_celler_client, fleet_celler_seed)
 # against stub celler and nix programs. Usage: OLD_SCRIPTS=<dir of the old scripts> sh regen-push.sh
 # The recordings are the oracle for the Rust tests in ../publish.rs.
+#
+# Declared substitution (the only one): the old shell hard-codes the fleet
+# Celler cache (one fixed server and cache name, in the push argument and in
+# the `[servers.<server>]` config line). The Rust subcommands take it as the
+# required `--cache SERVER:CACHE` option, and the tests pass the invented
+# value `cache-a:fleet`. To record the same behaviour under that invented
+# name, the copies of the old functions below get ONE textual substitution,
+# applied only to this recorder's copies: the old hard-coded push argument
+# becomes `cache-a:fleet` and the old hard-coded config server becomes
+# `cache-a` (the sed programs below spell both old values). The reason: the
+# recordings must name no server of ours, while everything else (argv shape,
+# config text shape, exit codes) is recorded unchanged.
 set -eu
 
 if [ "${OLD_SCRIPTS:-}" = "" ]; then
@@ -14,13 +26,22 @@ golden="$here/golden-push"
 mkdir -p "$golden"
 
 . "$OLD_SCRIPTS/fleet-cache-lock.sh"
-. "$OLD_SCRIPTS/fleet-build-phases.sh"
+# The declared substitution (see the header): a substituted copy of the old
+# phases file, so `fleet_celler_realized` records `cache-a:fleet`.
+phases_copy=$(mktemp)
+trap 'rm -f -- "$phases_copy"' EXIT HUP INT TERM
+sed 's/srv:fleet/cache-a:fleet/g; s/\[servers\.srv\]/[servers.cache-a]/g' \
+  "$OLD_SCRIPTS/fleet-build-phases.sh" > "$phases_copy"
+. "$phases_copy"
+rm -f -- "$phases_copy"
+trap - EXIT HUP INT TERM
 # fleet_celler_client and fleet_celler_seed live in fleet-build.sh, the driver
 # script (only its functions are sourced here; the script itself is not run).
 # fleet_celler_client derives the client installable from this repository and
-# the source revision; the recording stands in for it.
+# the source revision; the recording stands in for it. The same declared
+# substitution is applied to this recorder's copy of the two functions.
 fleet_celler_installable() { printf '%s\n' 'git+https://example.invalid/nixcache?rev=0123456789abcdef0123456789abcdef01234567#packages.x86_64-linux.celler'; }
-eval "$(sed -n '/^fleet_celler_client()/,/^}/p; /^fleet_celler_seed()/,/^}/p' "$OLD_SCRIPTS/fleet-build.sh")"
+eval "$(sed -n '/^fleet_celler_client()/,/^}/p; /^fleet_celler_seed()/,/^}/p' "$OLD_SCRIPTS/fleet-build.sh" | sed 's/srv:fleet/cache-a:fleet/g; s/\[servers\.srv\]/[servers.cache-a]/g')"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM

@@ -119,7 +119,7 @@ artifact=$(jq -cn \
 )
 
 # --- request files (bytes and the printed id); mode 0444 -----------------------------------
-built_at="2026-08-12T08:00:00Z"
+built_at="2001-08-12T08:00:00Z"
 targets_store_path="/nix/store/dddddddddddddddddddddddddddddddd-targets.json"
 (
   . "$OLD_SCRIPTS/nixdeploy-publication.sh"
@@ -179,7 +179,7 @@ targets_store_path="/nix/store/dddddddddddddddddddddddddddddddd-targets.json"
     out=$(nixdeploy_write_descriptor "$work/bad2.json" "$targets_store_path" "sha256:abc" "$built_at" "" "" 2>"$work/e") && code=0 || code=$?
     printf 'descriptor-short-base exit=%s stderr=%s\n' "$code" "$(cat "$work/e")"
 
-    out=$(nixdeploy_write_descriptor "$work/bad3.json" "$targets_store_path" none "2026-08-12 08:00:00" "" "" 2>"$work/e") && code=0 || code=$?
+    out=$(nixdeploy_write_descriptor "$work/bad3.json" "$targets_store_path" none "2001-08-12 08:00:00" "" "" 2>"$work/e") && code=0 || code=$?
     printf 'descriptor-bad-built-at exit=%s stderr=%s\n' "$code" "$(cat "$work/e")"
   )
 } > "$golden/refusals.txt"

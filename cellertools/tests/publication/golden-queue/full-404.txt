@@ -14,7 +14,7 @@ nix-store --add-root <WORK>/full-404/queue/gcroots/request-<ID>-targets -r <WORK
 ./request-<ID>.json mode=444
 --- file begin
 {
-  "builtAt": "2026-08-12T08:00:00Z",
+  "builtAt": "2001-08-12T08:00:00Z",
   "expectedBase": null,
   "hosts": [],
   "planes": [],

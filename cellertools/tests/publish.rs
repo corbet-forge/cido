@@ -192,6 +192,8 @@ fn push_realized_args(f: &Fixture) -> Vec<String> {
         f.results.to_string_lossy().into_owned(),
         "--url".into(),
         URL.into(),
+        "--cache".into(),
+        "cache-a:fleet".into(),
         "--token-file".into(),
         f.token.to_string_lossy().into_owned(),
         "--client".into(),
@@ -324,6 +326,8 @@ fn seed_args(f: &Fixture, extra: &[&str]) -> Vec<String> {
         FLAKE.into(),
         "--url".into(),
         URL.into(),
+        "--cache".into(),
+        "cache-a:fleet".into(),
         "--token-file".into(),
         f.credentials
             .join("celler.token")
@@ -611,7 +615,7 @@ fn results_empty_third_field_is_an_empty_argument() {
     assert_eq!(o.code, 0, "{}", o.err);
     let calls = fs::read_to_string(&f.log).unwrap_or_default();
     assert!(
-        calls.contains("srv:fleet  xdg="),
+        calls.contains("cache-a:fleet  xdg="),
         "empty third field not passed as an empty argument:\n{calls}"
     );
 }
@@ -720,6 +724,72 @@ fn seed_two_batches_first_fails_second_still_runs() {
         ],
     );
     f.check("seed-two-batch-failure", &o);
+}
+
+/// `--cache` is required by both subcommands: missing or malformed is the
+/// usage error (exit 2), and a well-formed value reaches the stub `celler`
+/// as `<SERVER>:<CACHE>` with a config naming `[servers.<SERVER>]`.
+#[test]
+fn cache_option_is_required_and_well_formed() {
+    let f = Fixture::new();
+
+    // Missing --cache on push-realized.
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--cache").unwrap();
+    args.remove(pos);
+    args.remove(pos);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 2, "push-realized without --cache: {}", o.err);
+    assert!(o.err.contains("--cache"), "{}", o.err);
+
+    // Missing --cache on seed.
+    let mut args = seed_args(&f, &[]);
+    let pos = args.iter().position(|a| a == "--cache").unwrap();
+    args.remove(pos);
+    args.remove(pos);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 2, "seed without --cache: {}", o.err);
+    assert!(o.err.contains("--cache"), "{}", o.err);
+
+    // Malformed --cache values on both subcommands.
+    for bad in ["fleet", ":fleet", "cache-a:", "a:b:c", "a b:c", "a:c/d"] {
+        let mut args = push_realized_args(&f);
+        let pos = args.iter().position(|a| a == "--cache").unwrap();
+        args[pos + 1] = bad.into();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = run_with(&f, &arg_refs, &[]);
+        assert_eq!(o.code, 2, "push-realized --cache {bad:?}: {}", o.err);
+
+        let mut args = seed_args(&f, &[]);
+        let pos = args.iter().position(|a| a == "--cache").unwrap();
+        args[pos + 1] = bad.into();
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = run_with(&f, &arg_refs, &[]);
+        assert_eq!(o.code, 2, "seed --cache {bad:?}: {}", o.err);
+    }
+
+    // A well-formed value: the stub sees `<SERVER>:<CACHE>`, the verify
+    // store ends in `/fleet`, and the config names the server.
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert!(
+        calls.contains("--ignore-upstream-cache-filter cache-a:fleet "),
+        "stub celler argv:\n{calls}"
+    );
+    assert!(
+        calls.contains(&format!("nix path-info --store {URL}/fleet ")),
+        "consumer verification store:\n{calls}"
+    );
+    let cfg = fs::read_to_string(&f.config_copy).unwrap();
+    assert!(
+        cfg.contains("[servers.cache-a]\n"),
+        "config server name:\n{cfg}"
+    );
 }
 
 /// After a failed push the private config directory is gone.

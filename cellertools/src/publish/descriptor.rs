@@ -351,10 +351,10 @@ mod tests {
 
     #[test]
     fn built_at_shape() {
-        assert!(has_built_at_shape("2026-08-12T08:00:00Z"));
-        assert!(!has_built_at_shape("2026-08-12 08:00:00Z"));
-        assert!(!has_built_at_shape("2026-08-12T08:00:00"));
-        assert!(!has_built_at_shape("2026-08-12T08:00:00+01:00"));
+        assert!(has_built_at_shape("2001-08-12T08:00:00Z"));
+        assert!(!has_built_at_shape("2001-08-12 08:00:00Z"));
+        assert!(!has_built_at_shape("2001-08-12T08:00:00"));
+        assert!(!has_built_at_shape("2001-08-12T08:00:00+01:00"));
         assert!(!has_built_at_shape(""));
     }
 
