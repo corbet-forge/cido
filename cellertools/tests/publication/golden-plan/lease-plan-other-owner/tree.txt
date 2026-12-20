@@ -1,0 +1,3 @@
+== targets
+644 regular file <CASE>/targets.json
+{}

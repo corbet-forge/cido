@@ -1,0 +1,7 @@
+== spool
+755 directory <CASE>/spool
+644 regular file <CASE>/spool/request
+--- <CASE>/spool/request
+revision 0123456789abcdef0123456789abcdef01234567
+/nix/store/77777777777777777777777777777777-node-1
+/nix/store/88888888888888888888888888888888-node-2

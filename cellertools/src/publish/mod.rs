@@ -8,10 +8,16 @@ pub mod descriptor;
 pub mod hostname;
 pub mod json;
 pub mod lease;
+pub mod mirror;
+pub mod pin;
+pub mod plan;
 pub mod realized;
 pub mod record;
 pub mod seed;
 
 pub use descriptor::{run_descriptor, run_partial, run_targets_hosts, run_targets_planes};
 pub use hostname::run_foreign_hostname;
+pub use mirror::run_mirror_request;
+pub use pin::run_pin;
+pub use plan::run_apply_plan;
 pub use record::run_record;

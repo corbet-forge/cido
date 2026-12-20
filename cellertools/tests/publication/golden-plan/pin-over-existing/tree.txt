@@ -1,0 +1,5 @@
+== pins
+750 directory <CASE>/pins
+444 regular file <CASE>/pins/pkg-a
+--- <CASE>/pins/pkg-a
+/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a

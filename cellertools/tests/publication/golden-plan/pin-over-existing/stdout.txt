@@ -1,0 +1,1 @@
+NIXDEPLOY_CACHE_PIN name=pkg-a target=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a

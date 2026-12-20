@@ -21,17 +21,44 @@ use crate::util::{capture, sha256_hex};
 
 const USAGE: &str = "usage: cellertools record --targets-file FILE --host H --plane P --backend B [--identity I] [--boot-mode managed|none] (--target STOREPATH | --artifact-json JSON) [--rescue-target STOREPATH | --rescue-artifact-json JSON]";
 
-struct Args {
-    targets_file: String,
-    host: String,
-    plane: String,
-    backend: String,
-    identity: String,
-    boot_mode: Option<String>,
-    target: Option<String>,
-    artifact_json: Option<String>,
-    rescue_target: Option<String>,
-    rescue_artifact_json: Option<String>,
+pub(crate) struct Args {
+    pub(crate) targets_file: String,
+    pub(crate) host: String,
+    pub(crate) plane: String,
+    pub(crate) backend: String,
+    pub(crate) identity: String,
+    pub(crate) boot_mode: Option<String>,
+    pub(crate) target: Option<String>,
+    pub(crate) artifact_json: Option<String>,
+    pub(crate) rescue_target: Option<String>,
+    pub(crate) rescue_artifact_json: Option<String>,
+}
+
+impl Args {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        targets_file: &str,
+        host: &str,
+        plane: &str,
+        backend: &str,
+        identity: &str,
+        boot_mode: Option<&str>,
+        target: &str,
+        rescue_target: Option<&str>,
+    ) -> Args {
+        Args {
+            targets_file: targets_file.to_owned(),
+            host: host.to_owned(),
+            plane: plane.to_owned(),
+            backend: backend.to_owned(),
+            identity: identity.to_owned(),
+            boot_mode: boot_mode.filter(|v| !v.is_empty()).map(str::to_owned),
+            target: Some(target.to_owned()),
+            artifact_json: None,
+            rescue_target: rescue_target.filter(|v| !v.is_empty()).map(str::to_owned),
+            rescue_artifact_json: None,
+        }
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<Args, i32> {
@@ -277,7 +304,7 @@ pub fn run_record(args: &[String]) -> i32 {
     }
 }
 
-fn record(args: &Args) -> Result<(), i32> {
+pub(crate) fn record(args: &Args) -> Result<(), i32> {
     let artifact = match (&args.target, &args.artifact_json) {
         (Some(t), _) => artifact_json(t)?,
         (_, Some(j)) => parse(j).map_err(|_| 1)?,

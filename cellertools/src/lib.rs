@@ -1,6 +1,7 @@
 //! Operational tools around a Celler Nix binary cache, one binary with subcommands:
-//! `bootstrap`, `push`, `push-realized`, `seed`, `mirrorpush`, `fleetsync` and
-//! `fleetmirror`.
+//! `bootstrap`, `push`, `push-realized`, `seed`, `mirrorpush`, `fleetsync`,
+//! `fleetmirror`, `record`, `foreign-hostname`, `descriptor`, `targets-hosts`,
+//! `targets-planes`, `partial`, `pin`, `mirror-request` and `apply-plan`.
 
 pub mod bootstrap;
 pub mod fleet;
@@ -25,7 +26,10 @@ commands:
   targets-planes   the sorted unique plane names of a targets file
   partial          exit 0 when a publication is partial (settings in the environment)
   push-realized    push the realized closures of a results file into the fleet cache and verify them
-  seed             archive the flake inputs of a commit into the fleet cache";
+  seed             archive the flake inputs of a commit into the fleet cache
+  pin              pin a built artifact by name into the cache pin directory
+  mirror-request   request the Frankfurt mirror for the realized closures of some hosts
+  apply-plan       apply a publication plan: record planes, pin packages";
 
 /// The whole program: `args` are the arguments after the program name; the result is the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
@@ -37,6 +41,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         "bootstrap" => bootstrap::run_bootstrap(rest),
         "push-realized" => publish::realized::run_push_realized(rest),
         "seed" => publish::seed::run_seed(rest),
+        "pin" => publish::run_pin(rest),
+        "mirror-request" => publish::run_mirror_request(rest),
+        "apply-plan" => publish::run_apply_plan(rest),
         "push" => push::run_push(rest),
         "mirrorpush" => mirrorpush::run_mirrorpush(rest),
         "fleetsync" => fleet::run_fleetsync(),
