@@ -198,6 +198,43 @@ export STUB_CELLER_RC=5
 run_case seed-push-failure fleet_celler_seed
 export STUB_CELLER_RC=0
 
+# push-realized: a last results line without a final newline is not read
+# (the old `read` loop drops it), and an empty client is refused as rc 2.
+# The token argument is $work/celler.token here, as the Rust test passes it.
+printf 'id-a|label a|/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a\n' > "$work/results-nonl"
+printf 'id-b|label b|/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b' >> "$work/results-nonl"
+run_case refuse-missing-final-newline fleet_celler_realized "$work/results-nonl" "$url" "$work/celler.token" "$bin/celler"
+run_case refuse-empty-client fleet_celler_realized "$results" "$url" "$work/celler.token" ""
+
+# seed: a path list that xargs splits into two batches, a failing first
+# batch and a succeeding second one (exit 123, both batches run). The stub
+# nix reads the archive JSON from a file and the stub celler keeps a marker
+# file so only its first call fails.
+seed_two_batches() {
+  # `nix` must read the big JSON from the file the stub honours.
+  STUB_ARCHIVE_FILE="$work/archive-two.json" fleet_celler_seed
+}
+{
+  printf '{"nodes":{'
+  i=0
+  while [ "$i" -lt 2600 ]; do
+    if [ "$i" -gt 0 ]; then printf ','; fi
+    printf '"n%05d":{"path":"/nix/store/%s%05d"}' "$i" "$(printf 'a%.0s' $(seq 1 45))" "$i"
+    i=$((i + 1))
+  done
+  printf '}}'
+} > "$work/archive-two.json"
+# The stub nix gains the same STUB_ARCHIVE_FILE reading the Rust test uses.
+nix_two="$bin/nix"
+sed -i 's|printf '\''%s\\n'\'' "\$STUB_ARCHIVE_JSON"|if [ -n "${STUB_ARCHIVE_FILE:-}" ]; then cat "$STUB_ARCHIVE_FILE"; else printf '\''%s\\n'\'' "$STUB_ARCHIVE_JSON"; fi|' "$nix_two"
+# The stub celler fails only its first call.
+celler_two="$bin/celler"
+sed -i 's|exit "${STUB_CELLER_RC:-0}"|if [ -n "${STUB_CELLER_FAIL_FIRST:-}" ]; then if [ -f "$CALL_LOG.fail-first-done" ]; then :; else : > "$CALL_LOG.fail-first-done"; exit "$STUB_CELLER_FAIL_FIRST"; fi; fi\nexit "${STUB_CELLER_RC:-0}"|' "$celler_two"
+rm -f "$log.fail-first-done"
+export STUB_CELLER_FAIL_FIRST=5
+run_case seed-two-batch-failure seed_two_batches
+export STUB_CELLER_FAIL_FIRST=''
+
 # normalize the recordings: the work directory and the PATH prefix of the stub
 # programs differ between the recording run and the Rust tests, so both numbers
 # are replaced by fixed words (the Rust tests do the same to their own output).

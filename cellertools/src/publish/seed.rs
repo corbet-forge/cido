@@ -3,17 +3,24 @@
 //! never blocks a publication: without a push token it is a note and exit 0.
 //! The paths come from the `path` values of the flake archive JSON at any depth
 //! (the old `jq -r '.. | .path? // empty'`), sorted unique, and are pushed with
-//! the same private configuration as `push-realized`, in calls whose arguments
-//! stay below 128 KiB. No retry; the exit code is the client's.
+//! the same private configuration as `push-realized`, split into calls the way
+//! the old `xargs` split them (a 128 KiB command-line budget). No retry; the
+//! exit code is `xargs`'s: 0 when every batch exits 0, 123 when any batch exits
+//! 1-125 (the later batches still run, and a batch timeout at 124 counts
+//! here), 124 when a batch exits 255 (no later batch runs), and 125 when a
+//! batch is killed by a signal.
 
 use std::process::Command;
 
-use crate::publish::realized::{take_batch, PushConfig};
-use crate::util::{capture, run_timeout};
+use crate::publish::realized::{take_batch, ConfigFailure, PushConfig};
+use crate::util::{capture, run_timeout_signal};
 
-/// Below this many bytes of arguments (the fixed prefix plus the paths) a
-/// `seed` push call stays; the list is then split into further calls, in order.
+/// The `xargs` command-line budget: a push call's argv (the `timeout 1800`
+/// words — the old run invokes the client through `timeout` — the client
+/// path, the fixed prefix and the paths, each with its NUL) stays within
+/// 128 KiB, and the list is then split into further calls, in order.
 const ARG_LIMIT: usize = 128 * 1024;
+const TIMEOUT_WORDS: usize = "timeout".len() + 1 + "1800".len() + 1;
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.windows(2)
@@ -142,8 +149,8 @@ pub fn run_seed(args: &[String]) -> i32 {
     };
 
     // Without a readable token the seeding is a note, exactly as the old code
-    // (`[ -r "$token_file" ]`).
-    if !std::path::Path::new(token_file).exists() {
+    // (`[ -r "$token_file" ]` tested by opening the file for reading).
+    if !crate::publish::realized::is_readable(token_file) {
         println!("note: no Celler push token; flake inputs not archived");
         return 0;
     }
@@ -152,8 +159,9 @@ pub fn run_seed(args: &[String]) -> i32 {
     };
 
     let config = match PushConfig::new(url, token_file) {
-        Some(c) => c,
-        None => return 1,
+        Ok(c) => c,
+        Err(ConfigFailure::Config) => return 1,
+        Err(ConfigFailure::TempDir) => return 1,
     };
 
     let mut archive = Command::new("nix");
@@ -173,8 +181,11 @@ pub fn run_seed(args: &[String]) -> i32 {
         return 1;
     }
 
-    // Push in calls whose arguments stay below ARG_LIMIT in total, in order;
-    // each call is under the old 1800 s limit. The exit code is the client's.
+    // Push in calls within the xargs 128 KiB budget, in order; each call is
+    // under the old 1800 s limit. The exit code is xargs': 0 when every batch
+    // exits 0; 123 when any batch exits 1-125 (a batch timeout at 124 counts
+    // here, and the later batches still run); 124 when a batch exits 255 (no
+    // later batch runs); 125 when a batch is killed by a signal.
     let fixed: Vec<&str> = vec![
         "push",
         "-j",
@@ -182,21 +193,30 @@ pub fn run_seed(args: &[String]) -> i32 {
         "--ignore-upstream-cache-filter",
         "srv:fleet",
     ];
-    let base: usize = fixed.iter().map(|a| a.len() + 1).sum::<usize>() + client.len() + 1;
+    let base: usize =
+        TIMEOUT_WORDS + fixed.iter().map(|a| a.len() + 1).sum::<usize>() + client.len() + 1;
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut rest: &[&str] = &refs;
-    let mut rc = 0;
+    let mut outcome = 0;
     while !rest.is_empty() {
         let batch = take_batch(rest, base, ARG_LIMIT);
         let mut cmd = Command::new(&client);
         cmd.args(&fixed)
             .args(batch)
             .env("XDG_CONFIG_HOME", config.dir());
-        rc = run_timeout(&mut cmd, Some(1800.0), None);
-        if rc != 0 {
+        let (rc, signal) = run_timeout_signal(&mut cmd, Some(1800.0), None);
+        if signal.is_some() {
+            outcome = 125;
             break;
+        }
+        if rc == 255 {
+            outcome = 124;
+            break;
+        }
+        if rc != 0 {
+            outcome = 123;
         }
         rest = &rest[batch.len()..];
     }
-    rc
+    outcome
 }

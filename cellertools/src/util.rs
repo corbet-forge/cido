@@ -87,6 +87,17 @@ pub fn capture(cmd: &mut Command) -> (i32, String) {
 /// `timeout SECONDS cmd < input`: the command in its own process group, with the bytes of `input` on stdin when given.
 /// On expiry the group gets SIGTERM and the status is 124, as GNU timeout says. `None` or zero seconds: no limit.
 pub fn run_timeout(cmd: &mut Command, secs: Option<f64>, input: Option<Vec<u8>>) -> i32 {
+    run_timeout_signal(cmd, secs, input).0
+}
+
+/// Like [`run_timeout`], and also the signal that killed the command, when it
+/// was killed by one (a timeout expiry is a plain 124, never a signal here):
+/// the exit status (128 + signal for a killed command), and the signal.
+pub fn run_timeout_signal(
+    cmd: &mut Command,
+    secs: Option<f64>,
+    input: Option<Vec<u8>>,
+) -> (i32, Option<i32>) {
     cmd.process_group(0);
     cmd.stdin(if input.is_some() {
         Stdio::piped()
@@ -95,7 +106,7 @@ pub fn run_timeout(cmd: &mut Command, secs: Option<f64>, input: Option<Vec<u8>>)
     });
     let mut child: Child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return spawn_failure(&prog_name(cmd), &e),
+        Err(e) => return (spawn_failure(&prog_name(cmd), &e), None),
     };
     if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
         // a writer thread: the program may read late or not at all (a broken pipe is not our failure)
@@ -109,9 +120,9 @@ pub fn run_timeout(cmd: &mut Command, secs: Option<f64>, input: Option<Vec<u8>>)
         let _ = tx.send(child.wait());
     });
     let limit = secs.filter(|s| *s > 0.0).map(Duration::from_secs_f64);
-    let waited = match limit {
+    match limit {
         Some(d) => match rx.recv_timeout(d) {
-            Ok(r) => return finish(r),
+            Ok(r) => finish(r),
             Err(_) => {
                 if let Some(p) = i32::try_from(pid)
                     .ok()
@@ -120,21 +131,20 @@ pub fn run_timeout(cmd: &mut Command, secs: Option<f64>, input: Option<Vec<u8>>)
                     let _ = rustix::process::kill_process_group(p, rustix::process::Signal::TERM);
                 }
                 let _ = rx.recv();
-                return 124;
+                (124, None)
             }
         },
-        None => rx.recv(),
-    };
-    match waited {
-        Ok(r) => finish(r),
-        Err(_) => 1,
+        None => match rx.recv() {
+            Ok(r) => finish(r),
+            Err(_) => (1, None),
+        },
     }
 }
 
-fn finish(r: std::io::Result<ExitStatus>) -> i32 {
+fn finish(r: std::io::Result<ExitStatus>) -> (i32, Option<i32>) {
     match r {
-        Ok(st) => status_code(st),
-        Err(_) => 1,
+        Ok(st) => (status_code(st), st.signal()),
+        Err(_) => (1, None),
     }
 }
 

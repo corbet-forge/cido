@@ -22,17 +22,20 @@ pub fn assert_owned(lock_dir: &Path, owner: Option<&str>) -> i32 {
         return 1;
     }
     let record = lock_dir.join("owner");
+    if !record.exists() {
+        eprintln!("fleet cache writer lease owner record is absent");
+        return 1;
+    }
+    // The old `[ "$(cat ...)" = "$lock_owner" ]`: `$(...)` strips every
+    // trailing newline from the command output, and nothing else (no spaces,
+    // no `\r`). A record that exists but cannot be read reads as empty
+    // through `$(cat ...)`, so it compares as empty: the third message.
     let held = match fs::read(record.as_path()) {
         Ok(bytes) => String::from_utf8_lossy(&bytes)
             .trim_end_matches('\n')
             .to_owned(),
-        Err(_) => {
-            eprintln!("fleet cache writer lease owner record is absent");
-            return 1;
-        }
+        Err(_) => String::new(),
     };
-    // The old `[ "$(cat ...)" = "$lock_owner" ]` trims trailing newlines through
-    // the command substitution; a record without one compares as itself.
     if held != owner {
         eprintln!("fleet cache writer lease belongs to another process");
         return 1;

@@ -398,16 +398,54 @@ fn seed_client_built() {
     f.check("seed-client-built", &o);
 }
 
+/// Fix 1: a failed seed batch exits 123, exactly as `xargs` did — the
+/// recording of the old shell now matches byte for byte.
 #[test]
-fn seed_push_failure_exit_is_the_clients() {
+fn seed_push_failure_exit_is_xargs_123() {
     let f = Fixture::new();
     let args = seed_args(&f, &[]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_with(&f, &arg_refs, &[("STUB_CELLER_RC", "5".into())]);
-    // The recordings of the old shell keep xargs' 123; the brief mandates the
-    // client's own exit code for the new binary. Everything else is equal.
-    let want = f.golden("seed-push-failure").replace("exit=123", "exit=5");
-    assert_eq!(f.recorded(&o), want);
+    f.check("seed-push-failure", &o);
+}
+
+/// Fix 1: a batch that exits 255 stops the seeding with 124, and no later
+/// batch runs.
+#[test]
+fn seed_exit_255_stops_with_124() {
+    let f = Fixture::new();
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_CELLER_RC", "255".into())]);
+    assert_eq!(o.code, 124, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    let pushes = calls
+        .lines()
+        .filter(|l| l.starts_with("celler push"))
+        .count();
+    assert_eq!(pushes, 1, "later batches must not run:\n{calls}");
+}
+
+/// Fix 1: a batch killed by a signal stops the seeding with 125.
+#[test]
+fn seed_signal_killed_batch_exits_125() {
+    let f = Fixture::new();
+    let celler = f.bin.join("celler");
+    let mut cbody = fs::read_to_string(&celler).unwrap();
+    cbody = cbody.replace(
+        "exit \"${STUB_CELLER_RC:-0}\"",
+        "if [ -n \"${STUB_CELLER_SIGNAL:-}\" ]; then kill -\"$STUB_CELLER_SIGNAL\" $$; fi\nexit \"${STUB_CELLER_RC:-0}\"",
+    );
+    fs::write(&celler, cbody).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&celler, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_CELLER_SIGNAL", "TERM".into())]);
+    assert_eq!(o.code, 125, "{}", o.err);
 }
 
 /// The token value never appears in any recorded argv, and the stub recorded
@@ -484,6 +522,211 @@ fn seed_splits_the_path_list_into_two_calls() {
     for line in &pushes {
         assert!(line.len() < 128 * 1024 + 512, "push call above the limit");
     }
+}
+
+/// Fix 2: the lease owner comparison strips trailing newlines only — an
+/// owner record of `lock-owner-1\n\n` still matches owner `lock-owner-1`.
+#[test]
+fn lease_owner_strips_trailing_newlines_only() {
+    let f = Fixture::new();
+    fs::write(f.lock.join("owner"), "lock-owner-1\n\n\n").unwrap();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+}
+
+/// Fix 2: an owner record with a trailing space does not match (only `\n`
+/// is stripped, nothing else): the third message.
+#[test]
+fn lease_owner_trailing_space_differs() {
+    let f = Fixture::new();
+    fs::write(f.lock.join("owner"), "lock-owner-1 \n").unwrap();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.err,
+        "fleet cache writer lease belongs to another process\n"
+    );
+}
+
+/// Fix 2: an owner file that exists but cannot be read compares as empty,
+/// which gives the third message. A directory in place of the file cannot be
+/// read as a file (unreadable for any user, root included).
+#[test]
+fn lease_unreadable_owner_reads_as_empty() {
+    let f = Fixture::new();
+    fs::remove_file(f.lock.join("owner")).unwrap();
+    fs::create_dir(f.lock.join("owner")).unwrap();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.err,
+        "fleet cache writer lease belongs to another process\n"
+    );
+}
+
+/// Fix 3: a results line whose path contains `|` pushes the whole rest of
+/// the line after the second `|`.
+#[test]
+fn results_path_may_contain_a_pipe() {
+    let f = Fixture::new();
+    let results = f.dir.path().join("results-pipe");
+    fs::write(
+        &results,
+        "id-a|label a|/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a|extra\n",
+    )
+    .unwrap();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--results").unwrap();
+    args[pos + 1] = results.to_string_lossy().into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(
+        calls.contains("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a|extra"),
+        "third field with a pipe not pushed whole:\n{calls}"
+    );
+}
+
+/// Fix 3: an empty third field becomes an empty argument.
+#[test]
+fn results_empty_third_field_is_an_empty_argument() {
+    let f = Fixture::new();
+    let results = f.dir.path().join("results-empty-third");
+    fs::write(&results, "id-a|label a|\n").unwrap();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--results").unwrap();
+    args[pos + 1] = results.to_string_lossy().into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(
+        calls.contains("srv:fleet  xdg="),
+        "empty third field not passed as an empty argument:\n{calls}"
+    );
+}
+
+/// Fix 3: a last results line without a final newline is not read (the old
+/// `read` loop drops it) — recording of the old shell, byte for byte.
+#[test]
+fn results_last_line_without_newline_is_dropped() {
+    let f = Fixture::new();
+    let results = f.dir.path().join("results-no-final-newline");
+    fs::write(
+        &results,
+        "id-a|label a|/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a\n\
+         id-b|label b|/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b",
+    )
+    .unwrap();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--results").unwrap();
+    args[pos + 1] = results.to_string_lossy().into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-missing-final-newline", &o);
+}
+
+/// Fix 4: `--client ""` is accepted and refused as rc 2, with the trailing
+/// space after the colon — recording of the old shell, byte for byte.
+#[test]
+fn refuse_empty_client() {
+    let f = Fixture::new();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--client").unwrap();
+    args[pos + 1] = String::new();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-empty-client", &o);
+}
+
+/// Fix 5: a failure creating the temp directory itself (an unwritable
+/// `TMPDIR`) is exit 1 with no message.
+#[test]
+fn unwritable_tmpdir_is_exit_1_without_a_message() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The config dir is created under TMPDIR; a regular file there cannot
+    // hold it, so the temp directory itself cannot be created.
+    let not_a_dir = f.dir.path().join("not-a-directory");
+    fs::write(&not_a_dir, "x").unwrap();
+    let o = run_with(
+        &f,
+        &arg_refs,
+        &[("TMPDIR", not_a_dir.to_string_lossy().into_owned())],
+    );
+    assert_eq!(o.code, 1);
+    assert_eq!(o.err, "");
+    assert_eq!(o.out, "");
+}
+
+/// Fix 1: with a seed path list split into two calls, a failure in the
+/// first batch still runs the second batch, and the exit code is 123 —
+/// recording of the old shell, byte for byte.
+#[test]
+fn seed_two_batches_first_fails_second_still_runs() {
+    let f = Fixture::new();
+    // 2600 paths of 60 bytes: two `xargs` batches, as in the split test.
+    let long = format!("/nix/store/{}", "a".repeat(45));
+    let mut nodes = String::new();
+    for i in 0..2600 {
+        if i > 0 {
+            nodes.push(',');
+        }
+        nodes.push_str(&format!("\"n{i:05}\":{{\"path\":\"{long}{i:05}\"}}"));
+    }
+    let json_file = f.dir.path().join("archive-two.json");
+    fs::write(&json_file, format!("{{\"nodes\":{{{nodes}}}}}")).unwrap();
+    let nix = f.bin.join("nix");
+    let mut body = fs::read_to_string(&nix).unwrap();
+    let needle = "printf '%s\\n' \"$STUB_ARCHIVE_JSON\"";
+    assert!(body.contains(needle), "stub nix body:\n{body}");
+    body = body.replace(
+        needle,
+        "if [ -n \"${STUB_ARCHIVE_FILE:-}\" ]; then cat \"$STUB_ARCHIVE_FILE\"; else printf '%s\\n' \"$STUB_ARCHIVE_JSON\"; fi",
+    );
+    fs::write(&nix, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The stub celler fails only its first call.
+    let celler = f.bin.join("celler");
+    let mut cbody = fs::read_to_string(&celler).unwrap();
+    let needle = "exit \"${STUB_CELLER_RC:-0}\"";
+    assert!(cbody.contains(needle), "stub celler body:\n{cbody}");
+    cbody = cbody.replace(
+        needle,
+        "if [ -n \"${STUB_CELLER_FAIL_FIRST:-}\" ]; then\n  if [ -f \"$CALL_LOG.fail-first-done\" ]; then\n    :\n  else\n    : > \"$CALL_LOG.fail-first-done\"\n    exit \"$STUB_CELLER_FAIL_FIRST\"\n  fi\nfi\nexit \"${STUB_CELLER_RC:-0}\"",
+    );
+    fs::write(&celler, cbody).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&celler, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(
+        &f,
+        &arg_refs,
+        &[
+            (
+                "STUB_ARCHIVE_FILE",
+                json_file.to_string_lossy().into_owned(),
+            ),
+            ("STUB_CELLER_FAIL_FIRST", "5".into()),
+        ],
+    );
+    f.check("seed-two-batch-failure", &o);
 }
 
 /// After a failed push the private config directory is gone.

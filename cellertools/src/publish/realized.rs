@@ -16,6 +16,16 @@ use crate::util::{run, run_quiet, terminated_lines};
 
 const PROG: &str = "nixdeploy-build";
 
+/// How creating the private configuration failed: the temp directory itself
+/// (the old `mktemp -d ... || return 1`: exit 1 with no message), or the
+/// config inside it — the `celler` subdirectory or `config.toml` (the old
+/// script counts a failing mkdir or write as a failed push).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFailure {
+    TempDir,
+    Config,
+}
+
 /// A private configuration directory (`celler-config.XXXXXX` under TMPDIR or
 /// /tmp, mode 0700) holding `celler/config.toml` with exactly the two lines the
 /// old script wrote. Removed on drop, on success and on failure alike.
@@ -24,7 +34,7 @@ pub struct PushConfig {
 }
 
 impl PushConfig {
-    pub fn new(url: &str, token_file: &str) -> Option<PushConfig> {
+    pub fn new(url: &str, token_file: &str) -> Result<PushConfig, ConfigFailure> {
         let base = std::env::var("TMPDIR")
             .ok()
             .filter(|v| !v.is_empty())
@@ -38,7 +48,7 @@ impl PushConfig {
                     let celler_dir = dir.join("celler");
                     if fs::create_dir(&celler_dir).is_err() {
                         let _ = fs::remove_dir(&dir);
-                        return None;
+                        return Err(ConfigFailure::Config);
                     }
                     let text = format!(
                         "[servers.srv]\nendpoint = \"{url}\"\ntoken-file = \"{token_file}\"\n"
@@ -48,15 +58,15 @@ impl PushConfig {
                         let _ = fs::remove_file(&file);
                         let _ = fs::remove_dir(&celler_dir);
                         let _ = fs::remove_dir(&dir);
-                        return None;
+                        return Err(ConfigFailure::Config);
                     }
-                    return Some(PushConfig { dir });
+                    return Ok(PushConfig { dir });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return None,
+                Err(_) => return Err(ConfigFailure::TempDir),
             }
         }
-        None
+        Err(ConfigFailure::TempDir)
     }
 
     pub fn dir(&self) -> &Path {
@@ -73,14 +83,15 @@ impl Drop for PushConfig {
 }
 
 /// Append one argument batch to a push call's argv total (the fixed prefix plus
-/// the paths), so the total stays below `limit` bytes; split only when a batch
+/// the paths), so the total stays within `limit` bytes (`xargs` fills its
+/// command-line buffer up to and including the limit); split only when a batch
 /// would not fit. Returns the paths of the first batch.
 pub fn take_batch<'a>(paths: &'a [&'a str], base: usize, limit: usize) -> &'a [&'a str] {
     let mut used = base;
     let mut n = 0;
     for p in paths {
         let cost = p.len() + 1;
-        if n > 0 && used + cost >= limit {
+        if n > 0 && used + cost > limit {
             break;
         }
         used += cost;
@@ -104,9 +115,11 @@ pub fn realized_paths(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_readable(path: &str) -> bool {
-    // `[ -r file ]`: a directory is readable too; the old test passes for one.
-    fs::metadata(path).is_ok() && Path::new(path).exists()
+/// `[ -r file ]`, tested the way the old shell tests it: open for reading
+/// and close again, never reading any content (and never `access(2)`). A
+/// directory opens for reading too, so the old test passes for one.
+pub(crate) fn is_readable(path: &str) -> bool {
+    fs::File::open(path).is_ok()
 }
 
 fn is_nonempty_file(path: &str) -> bool {
@@ -174,9 +187,16 @@ pub fn run_push_realized(args: &[String]) -> i32 {
     };
     let paths = realized_paths(&text);
 
+    // Creating the private configuration: a failure to write it counts as a
+    // failed push; a failure to create the temp directory itself is exit 1
+    // with no message (the old `mktemp -d ... || return 1`).
     let config = match PushConfig::new(url, token_file) {
-        Some(c) => c,
-        None => return 1,
+        Ok(c) => c,
+        Err(ConfigFailure::Config) => {
+            eprintln!("{PROG}: the Celler push failed");
+            return 1;
+        }
+        Err(ConfigFailure::TempDir) => return 1,
     };
     let mut cmd = Command::new(client);
     cmd.arg("push")
