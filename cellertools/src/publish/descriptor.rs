@@ -50,7 +50,7 @@ fn store_root() -> String {
 /// (`sha256:[0-9a-f][0-9a-f]*` plus the length test), whose glob `*` lets anything follow the first
 /// hex digit: the old writer accepted `sha256:ab` + 62 non-hex characters, which the worker then
 /// refused (`nixdeploy-publisher.py:175`). Here every one of the 64 characters must be lowercase hex.
-fn is_sha256_id(value: &str) -> bool {
+pub(crate) fn is_sha256_id(value: &str) -> bool {
     value.len() == 71
         && value.starts_with("sha256:")
         && value[7..]
@@ -156,41 +156,66 @@ pub fn run_descriptor(args: &[String]) -> i32 {
         Ok(a) => a,
         Err(code) => return code,
     };
+    match write_descriptor(
+        &a.output,
+        &a.targets,
+        &a.expected_base,
+        &a.built_at,
+        &a.hosts,
+        &a.planes,
+    ) {
+        Some(request_id) => {
+            println!("{request_id}");
+            0
+        }
+        None => 1,
+    }
+}
+
+/// The old `nixdeploy_write_descriptor` without its stdout line: writes the request (mode 0444) and returns its id.
+/// `None` is the old bare `return 1` (nothing on stderr, except the non-ASCII refusal). `queue` calls it too.
+pub(crate) fn write_descriptor(
+    output: &str,
+    targets: &str,
+    expected_base: &str,
+    built_at: &str,
+    hosts: &str,
+    planes: &str,
+) -> Option<String> {
     // The old checks, each a bare `return 1` with nothing on stderr (review fix 3).
     let prefix = format!("{}/", store_root());
-    if !a.targets.starts_with(&prefix) {
-        return 1;
+    if !targets.starts_with(&prefix) {
+        return None;
     }
-    let expected: Json = if a.expected_base == "none" {
+    let expected: Json = if expected_base == "none" {
         Json::Null
-    } else if is_sha256_id(&a.expected_base) {
-        Json::Str(a.expected_base.clone())
+    } else if is_sha256_id(expected_base) {
+        Json::Str(expected_base.to_owned())
     } else {
-        return 1;
+        return None;
     };
-    if !has_built_at_shape(&a.built_at) {
-        return 1;
+    if !has_built_at_shape(built_at) {
+        return None;
     }
-    let host_tokens = split_selectors(&a.hosts);
-    let plane_tokens = split_selectors(&a.planes);
+    let host_tokens = split_selectors(hosts);
+    let plane_tokens = split_selectors(planes);
     // Non-ASCII in any field is refused; the value is named on stderr so the caller can see it.
-    let mut fields: Vec<&str> = vec![&a.output, &a.targets, &a.expected_base, &a.built_at];
+    let mut fields: Vec<&str> = vec![output, targets, expected_base, built_at];
     fields.extend(host_tokens.iter().map(String::as_str));
     fields.extend(plane_tokens.iter().map(String::as_str));
-    let fields: Vec<&str> = fields;
     if refuse_non_ascii(&fields) {
         let bad = fields.iter().find(|f| !f.is_ascii()).unwrap_or(&"");
         eprintln!("nixdeploy: refusing non-ASCII value: {bad}");
-        return 1;
+        return None;
     }
-    if a.targets.contains('\0') || a.built_at.contains('\0') {
-        return 1;
+    if targets.contains('\0') || built_at.contains('\0') {
+        return None;
     }
     let body = Json::Object(vec![
         ("schemaVersion".to_owned(), Json::int(2)),
-        ("targetsFile".to_owned(), Json::Str(a.targets.clone())),
+        ("targetsFile".to_owned(), Json::Str(targets.to_owned())),
         ("expectedBase".to_owned(), expected),
-        ("builtAt".to_owned(), Json::Str(a.built_at.clone())),
+        ("builtAt".to_owned(), Json::Str(built_at.to_owned())),
         (
             "hosts".to_owned(),
             Json::Array(host_tokens.into_iter().map(Json::Str).collect()),
@@ -201,18 +226,17 @@ pub fn run_descriptor(args: &[String]) -> i32 {
         ),
     ]);
     let request_id = format!("request-{}", sha256_hex(body.compact_sorted().as_bytes()));
-    let mut full = body.clone();
+    let mut full = body;
     full.set("requestId", Json::Str(request_id.clone()));
     let text = format!("{}\n", full.pretty_sorted());
-    if fs::write(&a.output, text).is_err() {
-        return 1;
+    if fs::write(output, text).is_err() {
+        return None;
     }
-    let _ = fs::set_permissions(&a.output, fs::Permissions::from_mode(0o444));
-    println!("{request_id}");
-    0
+    let _ = fs::set_permissions(output, fs::Permissions::from_mode(0o444));
+    Some(request_id)
 }
 
-fn read_targets(path: &str) -> Result<Json, i32> {
+pub(crate) fn read_targets(path: &str) -> Result<Json, i32> {
     let text = fs::read_to_string(path).map_err(|_| 1)?;
     let value = parse(&text).map_err(|_| 1)?;
     if value.as_object().is_none() {
@@ -236,12 +260,7 @@ pub fn run_targets_hosts(args: &[String]) -> i32 {
     let Ok(root) = read_targets(path) else {
         return 1;
     };
-    let mut hosts: Vec<String> = root
-        .as_object()
-        .map(|pairs| pairs.iter().map(|(k, _)| k.clone()).collect())
-        .unwrap_or_default();
-    hosts.sort();
-    for h in hosts {
+    for h in target_hosts(&root) {
         println!("{h}");
     }
     0
@@ -262,19 +281,7 @@ pub fn run_targets_planes(args: &[String]) -> i32 {
     let Ok(root) = read_targets(path) else {
         return 1;
     };
-    let mut planes: Vec<String> = Vec::new();
-    if let Some(hosts) = root.as_object() {
-        for (_, host) in hosts {
-            if let Some(plane_obj) = host.get("planes").and_then(Json::as_object) {
-                for (name, _) in plane_obj {
-                    planes.push(name.clone());
-                }
-            }
-        }
-    }
-    planes.sort();
-    planes.dedup();
-    for p in planes {
+    for p in target_planes(&root) {
         println!("{p}");
     }
     0
@@ -288,14 +295,45 @@ pub fn run_partial(args: &[String]) -> i32 {
         );
         return 2;
     }
-    if env_nonempty("NIXDEPLOY_HOSTS").is_some()
-        || env_nonempty("NIXDEPLOY_PLANES").is_some()
-        || env_nonempty("NIXDEPLOY_EXCLUDE_TARGETS").is_some()
-    {
+    if is_partial() {
         0
     } else {
         1
     }
+}
+
+/// The old `nixdeploy_publication_is_partial`: any selector set makes a partial request.
+pub(crate) fn is_partial() -> bool {
+    env_nonempty("NIXDEPLOY_HOSTS").is_some()
+        || env_nonempty("NIXDEPLOY_PLANES").is_some()
+        || env_nonempty("NIXDEPLOY_EXCLUDE_TARGETS").is_some()
+}
+
+/// The old `nixdeploy_target_hosts`: the targets file's host keys, sorted.
+pub(crate) fn target_hosts(root: &Json) -> Vec<String> {
+    let mut hosts: Vec<String> = root
+        .as_object()
+        .map(|pairs| pairs.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    hosts.sort();
+    hosts
+}
+
+/// The old `nixdeploy_target_planes`: every plane name of every host, sorted, unique.
+pub(crate) fn target_planes(root: &Json) -> Vec<String> {
+    let mut planes: Vec<String> = Vec::new();
+    if let Some(hosts) = root.as_object() {
+        for (_, host) in hosts {
+            if let Some(plane_obj) = host.get("planes").and_then(Json::as_object) {
+                for (name, _) in plane_obj {
+                    planes.push(name.clone());
+                }
+            }
+        }
+    }
+    planes.sort();
+    planes.dedup();
+    planes
 }
 
 #[cfg(test)]

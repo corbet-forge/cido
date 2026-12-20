@@ -34,10 +34,11 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine;
 
-use crate::publish::descriptor::split_selectors;
-use crate::publish::json::{parse, Json};
+use crate::publish::descriptor::{
+    is_partial, is_sha256_id, read_targets, target_hosts, target_planes, write_descriptor,
+};
+use crate::publish::json::parse;
 use crate::publish::lease;
-use crate::util::sha256_hex;
 
 pub const QUEUE_USAGE: &str = "usage: cellertools queue --targets FILE --out-link PATH --queue-dir DIR --stable-url URL --lock-owner VALUE --selected N [--built-at TIME]";
 
@@ -340,14 +341,6 @@ fn base64_decode_repair(text: &str) -> Option<Vec<u8>> {
     engine.decode(text.trim_end_matches('=')).ok()
 }
 
-fn is_sha256_id(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 /// The `.payload` field, base64-decoded, parsed as JSON, its
 /// `.deploymentSetId` when it matches `^sha256:[0-9a-f]{64}$`.
 fn extract_base(temp: &Path) -> Option<String> {
@@ -415,132 +408,13 @@ fn read_expected_base(url: &str) -> BaseOutcome {
     result
 }
 
-// ---- descriptor (slice 1's writer, without its stdout id line) -------------
+// ---- partial selectors (slice 1's helpers) ---------------------------------
 
-fn store_root() -> String {
-    std::env::var("NIXDEPLOY_STORE_ROOT")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "/nix/store".to_owned())
-}
-
-fn has_built_at_shape(value: &str) -> bool {
-    let b = value.as_bytes();
-    b.len() == 20
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'Z'
-}
-
-/// Write the descriptor exactly as slice 1's `run_descriptor` does (same
-/// body, canonical id, pretty-sorted text, mode 0444, same silent refusals
-/// and the non-ASCII line), but return the id instead of printing it: the
-/// queue's stdout carries only the two log tokens. `run_descriptor` cannot
-/// be reused here because its id line would reach stdout; making its
-/// writer return the id is slice 1's change to request, not made here.
-fn write_descriptor(
-    output: &str,
-    targets: &str,
-    expected_base: &str,
-    built_at: &str,
-    hosts: &str,
-    planes: &str,
-) -> Option<String> {
-    let prefix = format!("{}/", store_root());
-    if !targets.starts_with(&prefix) {
-        return None;
-    }
-    let expected: Json = if expected_base == "none" {
-        Json::Null
-    } else if is_sha256_id(expected_base) {
-        Json::Str(expected_base.to_owned())
-    } else {
-        return None;
-    };
-    if !has_built_at_shape(built_at) {
-        return None;
-    }
-    let host_tokens = split_selectors(hosts);
-    let plane_tokens = split_selectors(planes);
-    let fields: Vec<&str> = {
-        let mut f: Vec<&str> = vec![output, targets, expected_base, built_at];
-        f.extend(host_tokens.iter().map(String::as_str));
-        f.extend(plane_tokens.iter().map(String::as_str));
-        f
-    };
-    if fields.iter().any(|f| !f.is_ascii()) {
-        let bad = fields.iter().find(|f| !f.is_ascii()).unwrap_or(&"");
-        eprintln!("nixdeploy: refusing non-ASCII value: {bad}");
-        return None;
-    }
-    if targets.contains('\0') || built_at.contains('\0') {
-        return None;
-    }
-    let body = Json::Object(vec![
-        ("schemaVersion".to_owned(), Json::int(2)),
-        ("targetsFile".to_owned(), Json::Str(targets.to_owned())),
-        ("expectedBase".to_owned(), expected),
-        ("builtAt".to_owned(), Json::Str(built_at.to_owned())),
-        (
-            "hosts".to_owned(),
-            Json::Array(host_tokens.into_iter().map(Json::Str).collect()),
-        ),
-        (
-            "planes".to_owned(),
-            Json::Array(plane_tokens.into_iter().map(Json::Str).collect()),
-        ),
-    ]);
-    let request_id = format!("request-{}", sha256_hex(body.compact_sorted().as_bytes()));
-    let mut full = body;
-    full.set("requestId", Json::Str(request_id.clone()));
-    let text = format!("{}\n", full.pretty_sorted());
-    fs::write(output, text).ok()?;
-    let _ = fs::set_permissions(output, fs::Permissions::from_mode(0o444));
-    Some(request_id)
-}
-
-// ---- partial selectors (slice 1) --------------------------------------------
-
-fn is_partial() -> bool {
-    std::env::var("NIXDEPLOY_HOSTS")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-        || std::env::var("NIXDEPLOY_PLANES")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-        || std::env::var("NIXDEPLOY_EXCLUDE_TARGETS")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-}
-
-/// `nixdeploy_target_hosts` / `nixdeploy_target_planes` of the targets file:
-/// newline-separated (the old `jq -r` output), hosts sorted (`keys[]`),
-/// planes sorted unique. `None` when the file cannot be read or parsed as
-/// an object (the old jq failures).
 fn targets_selectors(path: &str) -> Option<(String, String)> {
-    let text = fs::read_to_string(path).ok()?;
-    let root = parse(&text).ok()?;
-    let obj = root.as_object()?;
-    let mut hosts: Vec<String> = obj.iter().map(|(k, _)| k.clone()).collect();
-    hosts.sort();
-    let mut planes: Vec<String> = Vec::new();
-    for (_, host) in obj {
-        if let Some(plane_obj) = host.get("planes").and_then(Json::as_object) {
-            for (name, _) in plane_obj {
-                planes.push(name.clone());
-            }
-        }
-    }
-    planes.sort();
-    planes.dedup();
-    let join = |v: &[String]| v.iter().map(|s| format!("{s}\n")).collect::<String>();
-    Some((join(&hosts), join(&planes)))
+    let root = read_targets(path).ok()?;
+    let join = |v: Vec<String>| v.iter().map(|s| format!("{s}\n")).collect::<String>();
+    Some((join(target_hosts(&root)), join(target_planes(&root))))
 }
-
-// ---- the queue run ------------------------------------------------------------
 
 pub fn run_queue(args: &[String]) -> i32 {
     let a = match parse_queue_args(args) {
