@@ -79,7 +79,12 @@ pub(crate) fn create_dir_all_reporting(path: &Path) -> Result<(), (PathBuf, std:
         match fs::metadata(component) {
             Ok(meta) if meta.is_dir() => continue,
             Ok(_) => {
-                return Err((component.clone(), std::io::Error::from_raw_os_error(17)));
+                // GNU mkdir -p and install -d name the non-directory
+                // component, with ENOTDIR when it is an intermediate one;
+                // EEXIST is only the answer when the target itself is the
+                // non-directory.
+                let errno = if component.as_path() == path { 17 } else { 20 };
+                return Err((component.clone(), std::io::Error::from_raw_os_error(errno)));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // `metadata` on a dangling symlink reports NotFound, but the
@@ -253,4 +258,30 @@ pub fn run_pin(args: &[String]) -> i32 {
         }
     }
     pin_artifact(&name, &target, lock_owner.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_in_an_intermediate_component_is_not_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        let target = file.join("pins");
+        let (reported, error) = create_dir_all_reporting(&target).unwrap_err();
+        assert_eq!(reported, file);
+        assert_eq!(os_message(&error), "Not a directory");
+    }
+
+    #[test]
+    fn a_file_as_the_target_is_file_exists_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pins");
+        fs::write(&file, "x").unwrap();
+        let (reported, error) = create_dir_all_reporting(&file).unwrap_err();
+        assert_eq!(reported, file);
+        assert_eq!(os_message(&error), "File exists");
+    }
 }
