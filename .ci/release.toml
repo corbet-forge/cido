@@ -1,0 +1,21 @@
+schema = 1
+
+[[program]]
+name = "celler"
+kind = "binary"
+version = "celler/pyproject.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "celler-release-build"]
+
+[program.artifacts]
+linux-x86_64 = ["cellerd-v{version}-x86_64-unknown-linux-musl", "celler-v{version}-x86_64-unknown-linux-musl"]
+
+[[program]]
+name = "cellertools"
+kind = "binary"
+version = "cellertools/Cargo.toml"
+platforms = ["linux-x86_64"]
+build = ["ccid", "check", "--repo", ".", "--check", "cellertools-release-build"]
+
+[program.artifacts]
+linux-x86_64 = "cellertools-v{version}-x86_64-unknown-linux-musl"

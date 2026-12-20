@@ -2,64 +2,8 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "51819c07c85f5da87ce288ac19df918ab6b372e1c6f1623e02713184b0d748b4",
+  "manifest_sha256": "2eb2f43ec4afcebec8f22c8de0c1c99b10150df80126ed01c735a8864ca7fee1",
   "jobs": {
-    "release-celler": {
-      "job": "release-celler",
-      "scheduler": "forgejo",
-      "checks": [
-        "celler-release-build"
-      ],
-      "workflow": "release-celler",
-      "command": [
-        "ccid:release-build"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
-    "release-celler-promote": {
-      "job": "release-celler-promote",
-      "scheduler": "forgejo",
-      "checks": [],
-      "workflow": "release-celler",
-      "command": [
-        "ccid:release-promote"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
-    "release-cellertools": {
-      "job": "release-cellertools",
-      "scheduler": "forgejo",
-      "checks": [
-        "cellertools-release-build"
-      ],
-      "workflow": "release-cellertools",
-      "command": [
-        "ccid:release-build"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
-    "release-cellertools-promote": {
-      "job": "release-cellertools-promote",
-      "scheduler": "forgejo",
-      "checks": [],
-      "workflow": "release-cellertools",
-      "command": [
-        "ccid:release-promote"
-      ],
-      "runs_on": "linux",
-      "events": [
-        "manual"
-      ]
-    },
     "verify": {
       "job": "verify",
       "scheduler": "forgejo",

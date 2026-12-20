@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
-# The files of a cellertools release, made by the release run (`ccid release build`, product `cellertools`): the program of this
+# The files of a cellertools release, made by the release run (`cidr release build`, program `cellertools`): the program of this
 # repository (crate `cellertools`) compiled as a static x86_64 Linux executable (musl, linked by the toolchain's own rust-lld),
 # named cellertools-v<version>-x86_64-unknown-linux-musl. The version and the output directory come from the release run;
 # promotion adds SHA256SUMS. The consumer checks the binary it deploys. Modelled on release-build-celler.sh (same toolchain
 # settings, same checks); only the source differs: this commit instead of a pinned upstream one.
 set -euo pipefail
-: "${CCID_RELEASE_DIR:?run by ccid release build}"
-: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+: "${CIDR_RELEASE_DIR:?run by cidr release build}"
+: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
+: "${CIDR_RELEASE_PROGRAM:?run by cidr release build}"
+[ "$CIDR_RELEASE_PROGRAM" = "cellertools" ] || { echo "CIDR_RELEASE_PROGRAM=$CIDR_RELEASE_PROGRAM names no released program" >&2; exit 1; }
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 
 package_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/cellertools/Cargo.toml" | head -n 1)
-[ "$package_version" = "$CCID_RELEASE_VERSION" ] || { echo "cellertools/Cargo.toml says $package_version, the release run says $CCID_RELEASE_VERSION" >&2; exit 1; }
+[ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "cellertools/Cargo.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$root"
 export CARGO_TARGET_DIR="$work/target"
+# No compiler cache, wrapper or incremental setting of the job's environment may touch the release's bytes: the same commit must
+# give the same file on any machine (a rebuild by a reviewer compares the checksum).
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER=''
+# The runner slot's cache profile sets CARGO_INCREMENTAL=1, which lays the code out differently: the release is never incremental.
+export CARGO_INCREMENTAL=0
 
 sysroot=$(rustc --print sysroot)
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -55,7 +62,7 @@ export CFLAGS_x86_64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -
 cargo build --locked --release --target "$target" -p cellertools --bin cellertools
 
 for bin in cellertools; do
-  out="$CCID_RELEASE_DIR/$bin-v${CCID_RELEASE_VERSION}-$target"
+  out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
   install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
   # Each release file must be a static binary that runs anywhere.
   file -b "$out" | grep -q 'static' || { echo "$bin is not statically linked: $(file -b "$out")" >&2; exit 1; }
