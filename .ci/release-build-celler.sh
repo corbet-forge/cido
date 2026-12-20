@@ -45,6 +45,9 @@ export CELLER_DISTRIBUTOR=celler
 
 sysroot=$(rustc --print sysroot)
 host=$(rustc -vV | sed -n 's/^host: //p')
+# The dependencies are fetched first, so their registry and git directories exist when the remap list below is built: on a
+# cold cargo home they would be missing from it, and the build-path check would refuse the binary.
+cargo fetch --locked --target "$target"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # Build paths end up in panic messages: map every local prefix to a neutral one, so the binaries name no machine.
 remap=(--remap-path-prefix="$work=/src" --remap-path-prefix="$sysroot=/rustc")
