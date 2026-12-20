@@ -223,6 +223,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// The system message of an OS error, as the C locale coreutils print it:
 /// Rust's `io::Error` display appends ` (os error N)`, which is dropped.
+///
+/// The text is the target libc's `strerror`, not a table of ours. glibc and
+/// musl share the common texts (for example `File exists`, `Not a directory`,
+/// `Permission denied`, `No such file or directory`) but are not guaranteed
+/// to match on every errno, so a rarer error may read differently on the
+/// musl release build than on a glibc build.
 pub fn os_message(e: &std::io::Error) -> String {
     let text = e.to_string();
     match e.raw_os_error() {
@@ -235,21 +241,49 @@ pub fn os_message(e: &std::io::Error) -> String {
     }
 }
 
-/// A path quoted as coreutils quotes operands in its diagnostics: wrapped in
-/// ASCII single quotes, with non-printable bytes escaped (`'\''` for a quote).
+/// A path quoted as coreutils quotes operands in its diagnostics (the C
+/// locale's escape style): wrapped in ASCII single quotes, a single quote
+/// written `\'`, a backslash `\\`, the bytes `\a \b \t \n \v \f \r` as their
+/// C escapes, and any other non-printable byte as a three-digit octal escape.
 pub fn quoted_path(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 2);
     out.push('\'');
     for &b in path.as_bytes() {
         match b {
-            b'\'' => out.push_str("'\\''"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
+            b'\'' => out.push_str("\\'"),
+            b'\\' => out.push_str("\\\\"),
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x09 => out.push_str("\\t"),
+            0x0a => out.push_str("\\n"),
+            0x0b => out.push_str("\\v"),
+            0x0c => out.push_str("\\f"),
+            0x0d => out.push_str("\\r"),
             0x20..=0x7e => out.push(b as char),
             _ => out.push_str(&format!("\\{:03o}", b)),
         }
     }
     out.push('\'');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_is_escaped_as_coreutils_does() {
+        assert_eq!(quoted_path("it's"), "'it\\'s'");
+        assert_eq!(quoted_path("a\\b"), "'a\\\\b'");
+        assert_eq!(quoted_path("plain/path"), "'plain/path'");
+    }
+
+    #[test]
+    fn control_bytes_use_the_c_escapes_or_octal() {
+        assert_eq!(
+            quoted_path("\x07\x08\x09\x0a\x0b\x0c\x0d"),
+            "'\\a\\b\\t\\n\\v\\f\\r'"
+        );
+        assert_eq!(quoted_path("\x01\x7f\u{e9}"), "'\\001\\177\\303\\251'");
+    }
 }
