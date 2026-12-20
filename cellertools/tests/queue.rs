@@ -856,6 +856,7 @@ fn worker_accepts_produced_request() {
     fs::create_dir_all(&wstore).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/publication/worker-accepts.py");
     for worker in workers.into_iter().flatten() {
+        let _exec = common::exec_lock();
         let status = std::process::Command::new("python3")
             .arg("-I")
             .arg(&script)
