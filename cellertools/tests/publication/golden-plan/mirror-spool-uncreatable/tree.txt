@@ -1,0 +1,2 @@
+== spool
+absent <CASE>/ro/spool

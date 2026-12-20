@@ -1,0 +1,2 @@
+mkdir: cannot create directory '<CASE>/ro/spool': Permission denied
+note: NIXDEPLOY_MIRROR_FAILED the mirror request could not be written to <CASE>/ro/spool; the next publication or the 30-minute celler-fleet-mirror run completes the Frankfurt mirror

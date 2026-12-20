@@ -220,3 +220,36 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     out
 }
+
+/// The system message of an OS error, as the C locale coreutils print it:
+/// Rust's `io::Error` display appends ` (os error N)`, which is dropped.
+pub fn os_message(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    match e.raw_os_error() {
+        Some(code) => {
+            let suffix = format!(" (os error {code})");
+            text.strip_suffix(&suffix)
+                .map_or_else(|| text.clone(), str::to_owned)
+        }
+        None => text,
+    }
+}
+
+/// A path quoted as coreutils quotes operands in its diagnostics: wrapped in
+/// ASCII single quotes, with non-printable bytes escaped (`'\''` for a quote).
+pub fn quoted_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('\'');
+    for &b in path.as_bytes() {
+        match b {
+            b'\'' => out.push_str("'\\''"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{:03o}", b)),
+        }
+    }
+    out.push('\'');
+    out
+}

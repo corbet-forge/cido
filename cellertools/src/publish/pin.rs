@@ -10,10 +10,10 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::publish::lease;
-use crate::util::env_nonempty;
+use crate::util::{env_nonempty, os_message, quoted_path};
 
 pub const DEFAULT_PIN_DIR: &str = "/var/lib/nixdeploy/cache-pins";
 
@@ -34,16 +34,106 @@ fn option(args: &[String], name: &str) -> Option<String> {
     None
 }
 
+enum EnsureError {
+    Create {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    ChangeMode {
+        error: std::io::Error,
+    },
+}
+
 /// `install -m0750 -d`: create the directory (and any missing parents), then
 /// set mode 0750 on the directory itself, also when it already exists. An
 /// existing non-directory at the path (or under it) is a failure.
-fn ensure_dir_0750(path: &str) -> Result<(), ()> {
+fn ensure_dir_0750(path: &str) -> Result<(), EnsureError> {
     let p = Path::new(path);
-    fs::create_dir_all(p).map_err(|_| ())?;
+    create_dir_all_reporting(p).map_err(|(path, error)| EnsureError::Create { path, error })?;
     if !p.is_dir() {
-        return Err(());
+        // `create_dir_all` above already failed on a non-directory, so this
+        // is unreachable; kept as the guard the old code had.
+        return Err(EnsureError::Create {
+            path: p.to_path_buf(),
+            error: std::io::Error::from_raw_os_error(17),
+        });
     }
-    fs::set_permissions(p, fs::Permissions::from_mode(0o750)).map_err(|_| ())
+    fs::set_permissions(p, fs::Permissions::from_mode(0o750))
+        .map_err(|error| EnsureError::ChangeMode { error })
+}
+
+/// `mkdir -p` / `install -d` semantics with the failing component reported:
+/// GNU coreutils name the first path component they cannot create (or that
+/// stands in the way), not necessarily the full target. Symlinks named by a
+/// component are followed, as both tools follow them.
+pub(crate) fn create_dir_all_reporting(path: &Path) -> Result<(), (PathBuf, std::io::Error)> {
+    // Ancestors from the root (or `.`) down to the full path.
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(c) = cur {
+        chain.push(c.to_path_buf());
+        cur = c.parent();
+    }
+    chain.reverse();
+    for component in &chain {
+        match fs::metadata(component) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(_) => {
+                return Err((component.clone(), std::io::Error::from_raw_os_error(17)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // `metadata` on a dangling symlink reports NotFound, but the
+                // name exists; coreutils report EEXIST there (as `mkdir -p`).
+                if component.symlink_metadata().is_ok() {
+                    // A symlink to a non-directory: metadata would have
+                    // succeeded above, so only a dangling symlink reaches
+                    // here, and it stands in the way as EEXIST.
+                    return Err((component.clone(), std::io::Error::from_raw_os_error(17)));
+                }
+                match fs::create_dir(component) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // Lost a race, or a dangling symlink appeared: as
+                        // coreutils, accept only a directory now.
+                        if !component.is_dir() {
+                            return Err((component.clone(), e));
+                        }
+                    }
+                    Err(e) => return Err((component.clone(), e)),
+                }
+            }
+            Err(e) => return Err((component.clone(), e)),
+        }
+    }
+    Ok(())
+}
+
+/// The `mv -Tf` line for a failed rename, as GNU mv prints it in the C
+/// locale: a destination that is a directory is named first, a missing
+/// source is a `cannot stat` line, anything else is `cannot move`.
+pub(crate) fn mv_error_line(source: &Path, dest: &Path, error: &std::io::Error) -> String {
+    let src = source.to_string_lossy();
+    let dst = dest.to_string_lossy();
+    if dest.is_dir() {
+        format!(
+            "mv: cannot overwrite directory {} with non-directory {}",
+            quoted_path(&dst),
+            quoted_path(&src)
+        )
+    } else if error.kind() == std::io::ErrorKind::NotFound && !source.exists() {
+        format!(
+            "mv: cannot stat {}: {}",
+            quoted_path(&src),
+            os_message(error)
+        )
+    } else {
+        format!(
+            "mv: cannot move {} to {}: {}",
+            quoted_path(&src),
+            quoted_path(&dst),
+            os_message(error)
+        )
+    }
 }
 
 /// Pin `target` under `name`: the old `pin_cache_artifact` body, lease check
@@ -70,7 +160,23 @@ pub(crate) fn pin_artifact(name: &str, target: &str, lock_owner: Option<&str>) -
     if !pin_dir.starts_with('/') {
         return 2;
     }
-    if ensure_dir_0750(&pin_dir).is_err() {
+    if let Err(err) = ensure_dir_0750(&pin_dir) {
+        match err {
+            EnsureError::Create { path, error } => {
+                eprintln!(
+                    "install: cannot create directory {}: {}",
+                    quoted_path(&path.to_string_lossy()),
+                    os_message(&error)
+                );
+            }
+            EnsureError::ChangeMode { error } => {
+                eprintln!(
+                    "install: cannot change permissions of {}: {}",
+                    quoted_path(&pin_dir),
+                    os_message(&error)
+                );
+            }
+        }
         return 1;
     }
     let dir = Path::new(&pin_dir);
@@ -85,16 +191,40 @@ pub(crate) fn pin_artifact(name: &str, target: &str, lock_owner: Option<&str>) -
             .open(&temp)?;
         file.write_all(target.as_bytes())?;
         file.write_all(b"\n")?;
-        drop(file);
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o444))
+        Ok(())
     })();
-    if written.is_err() {
+    if let Err(error) = written {
+        // The shell's own redirect error, with this program's name in place
+        // of the shell's file-and-line prefix (the one differing line).
+        eprintln!(
+            "nixdeploy-build: {}: {}",
+            temp.to_string_lossy(),
+            os_message(&error)
+        );
+        let _ = fs::remove_file(&temp);
+        return 1;
+    }
+    if let Err(error) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o444)) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            eprintln!(
+                "chmod: cannot access {}: {}",
+                quoted_path(&temp.to_string_lossy()),
+                os_message(&error)
+            );
+        } else {
+            eprintln!(
+                "chmod: changing permissions of {}: {}",
+                quoted_path(&temp.to_string_lossy()),
+                os_message(&error)
+            );
+        }
         let _ = fs::remove_file(&temp);
         return 1;
     }
     // `mv -T`: a file at the pin name is replaced; a directory there is a
     // failure (and the temp file is removed).
-    if fs::rename(&temp, &dest).is_err() {
+    if let Err(error) = fs::rename(&temp, &dest) {
+        eprintln!("{}", mv_error_line(&temp, &dest, &error));
         let _ = fs::remove_file(&temp);
         return 1;
     }

@@ -21,12 +21,14 @@
 # machines (`umask 022` below pins the modes the old `mkdir`/`printf`
 # creations get; the Rust tests run the binary under the same umask).
 #
-# Diagnostics of the external coreutils the old functions call (`mkdir:`,
-# `mv:`) are stripped from the recorded stderr: they are that tool's wording
-# on the recording host, not the functions' own lines (the mirror note line
-# and the lease messages are recorded byte for byte).
+# The old shell runs under `LC_ALL=C`; the diagnostics of the external
+# coreutils the old functions call (`install:`, `mkdir:`, `mv:`, `chmod:`,
+# `mktemp:`) are recorded byte for byte (ASCII quotes). Only the shell's own
+# redirect-error prefix (the script name and line number) is normalised, to
+# `nixdeploy-build: `, the prefix the Rust code prints for that one line.
 set -eu
 umask 022
+export LC_ALL=C
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 if [ -z "${OLD_SCRIPTS:-}" ]; then
@@ -159,9 +161,9 @@ export PATH
     _rc=$?
     set -e
     printf 'exit=%s\n' "$_rc" > "$outdir/status.txt"
-    sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.<PIN>.\1.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g" \
+    sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.\1.<PIN>.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g" \
       "$_case/stdout" > "$outdir/stdout.txt"
-    sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.<PIN>.\1.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g; /^mkdir:/d; /^mv:/d" \
+    sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.\1.<PIN>.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g; s|^regen-plan\.sh: line [0-9]*: |nixdeploy-build: |; s|^[^ ]*\.sh: line [0-9]*: |nixdeploy-build: |; s|^[A-Za-z0-9_+./-]*: line [0-9]*: |nixdeploy-build: |; /^rm:/d" \
       "$_case/stderr" > "$outdir/stderr.txt"
     # Pin and spool trees (each variable bound by the scenario before the call
     # is listed when it exists).
@@ -178,7 +180,7 @@ export PATH
         echo "== spool"
         tree "$tree_spool"
       fi
-    } | sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.<PIN>.\1.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g" \
+    } | sed "s|$_case|<CASE>|g; s|$work|<WORK>|g; s|\.\([A-Za-z0-9._-]*\)\.$pid\.next|.\1.<PIN>.next|g; s|\.request\.[A-Za-z0-9]*|.request.<RANDOM>|g" \
       > "$outdir/tree.txt"
     tree_targets=
     tree_pins=
@@ -334,6 +336,54 @@ EOF
   }
   run_case pin-over-directory sc_pin_over_directory
 
+  # --- pin: the pin dir cannot be created (parent without write permission) -------------------
+  # The install line names the failing component; the mode of the parent is
+  # restored after the call so the tree can be listed and removed.
+  sc_pin_dir_uncreatable() {
+    _c="$work/cases/pin-dir-uncreatable"
+    mkdir -p "$_c/ro"
+    chmod 0500 "$_c/ro"
+    tree_pins="$_c/ro/pins"
+    export NIXDEPLOY_CACHE_PIN_DIR="$_c/ro/pins"
+    pin_cache_artifact pkg-a "$host_a"
+    _rc=$?
+    chmod 0700 "$_c/ro"
+    return "$_rc"
+  }
+  run_case pin-dir-uncreatable sc_pin_dir_uncreatable
+
+  # --- pin: the temp write fails (a directory at the temp name) -------------------------------
+  # The shell's redirect prefix is normalised by `run_case`; the Rust code
+  # prints `nixdeploy-build: <path>: <message>` for this line. The old
+  # trap's `rm:` line for the unremovable temp is dropped by `run_case`.
+  # This scenario is recorded from the old shell only: the Rust binary's
+  # temp name carries its own pid, so a directory planted at the shell's
+  # temp name cannot be staged for it (no Rust test uses this golden).
+  sc_pin_temp_is_directory() {
+    _c="$work/cases/pin-temp-is-directory"
+    mkdir -p "$_c/pins"
+    mkdir -p "$_c/pins/.pkg-a.$$.next"
+    tree_pins="$_c/pins"
+    pin_cache_artifact pkg-a "$host_a"
+  }
+  run_case pin-temp-is-directory sc_pin_temp_is_directory
+
+  # --- apply-plan: a package line fails that way; the other lines still applied ---------------
+  sc_plan_package_pin_fails() {
+    _c="$work/cases/plan-package-pin-fails"
+    results_std "$_c/results"
+    cat > "$_c/plan" <<'EOF'
+package|pkg-a|-|-|-|-|pkg-a-old|-
+plane|host-b|nixos|nixos|-|none|nixos-host-b|-
+EOF
+    mkdir -p "$_c/pins/pkg-a"
+    printf '{}\n' > "$_c/targets.json"
+    tree_targets="$_c/targets.json"
+    tree_pins="$_c/pins"
+    fleet_apply_publication_plan "$_c/plan" "$_c/results" "$_c/targets.json"
+  }
+  run_case plan-package-pin-fails sc_plan_package_pin_fails
+
   # --- mirror fixtures ----------------------------------------------------------------------
   mirror_rev=0123456789abcdef0123456789abcdef01234567
   mirror_std() {
@@ -418,6 +468,21 @@ EOF
     fleet_celler_mirror_request "$_c/results" "$_c/spool" "$mirror_rev" host-a
   }
   run_case mirror-unwritable-spool sc_mirror_unwritable_spool
+
+  # spool that cannot be created (parent without write permission): the
+  # mkdir line, then the note; the mode is restored after the call.
+  sc_mirror_spool_uncreatable() {
+    _c="$work/cases/mirror-spool-uncreatable"
+    mirror_std "$_c/results"
+    mkdir -p "$_c/ro"
+    chmod 0500 "$_c/ro"
+    tree_spool="$_c/ro/spool"
+    fleet_celler_mirror_request "$_c/results" "$_c/ro/spool" "$mirror_rev" host-a
+    _rc=$?
+    chmod 0700 "$_c/ro"
+    return "$_rc"
+  }
+  run_case mirror-spool-uncreatable sc_mirror_spool_uncreatable
 
   # --- the three lease refusals for each subcommand ------------------------------------------
   # matching owner (the lease-owner-1 record) is the success path above; here

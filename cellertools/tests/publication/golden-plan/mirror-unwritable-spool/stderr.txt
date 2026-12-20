@@ -1,1 +1,2 @@
+mkdir: cannot create directory '<CASE>/spool': File exists
 note: NIXDEPLOY_MIRROR_FAILED the mirror request could not be written to <CASE>/spool; the next publication or the 30-minute celler-fleet-mirror run completes the Frankfurt mirror

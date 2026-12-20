@@ -1,0 +1,2 @@
+== pins
+absent <CASE>/ro/pins

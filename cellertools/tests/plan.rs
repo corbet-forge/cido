@@ -56,6 +56,44 @@ fn closure_json() -> String {
     format!("{{{}}}", entries.join(", "))
 }
 
+/// The temp-name placeholders of `regen-plan.sh`: the pin temp is
+/// `.<name>.<pid>.next` and the mirror temp `.request.<six alphanumerics>`.
+fn normalize_names(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        if bytes[i] == b'.' && i + 1 < s.len() {
+            // pin temp: `.` + name + `.` + digits + `.next`
+            let rest = &s[i + 1..];
+            if let Some(dot) = rest.find('.') {
+                let after = &rest[dot + 1..];
+                let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits > 0 && after[digits..].starts_with(".next") {
+                    out.push('.');
+                    out.push_str(&rest[..dot]);
+                    out.push_str(".<PIN>.next");
+                    i += 1 + dot + 1 + digits + 5;
+                    continue;
+                }
+            }
+            // mirror temp: `.request.` + six alphanumerics
+            if let Some(after) = s[i..].strip_prefix(".request.") {
+                let six = after.bytes().take(6).count();
+                if six == 6 && after[..6].bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    out.push_str(".request.<RANDOM>");
+                    i += ".request.".len() + 6;
+                    continue;
+                }
+            }
+        }
+        let ch_len = s[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 fn golden_dir(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/publication/golden-plan")
@@ -201,11 +239,10 @@ impl Case {
 
     fn tree_lines(&self, path: &Path) -> String {
         let case = self.dir.path().to_string_lossy();
+        let shown =
+            |p: &Path| normalize_names(&p.to_string_lossy().replace(case.as_ref(), "<CASE>"));
         if !path.exists() && path.symlink_metadata().is_err() {
-            return format!(
-                "absent {}\n",
-                path.to_string_lossy().replace(case.as_ref(), "<CASE>")
-            );
+            return format!("absent {}\n", shown(path));
         }
         let mut out = String::new();
         let meta = fs::metadata(path).unwrap();
@@ -219,7 +256,7 @@ impl Case {
         out.push_str(&format!(
             "{:o} {kind} {}\n",
             self.recorded_mode(path),
-            path.to_string_lossy().replace(case.as_ref(), "<CASE>")
+            shown(path)
         ));
         if meta.is_dir() {
             let mut paths: Vec<PathBuf> = Vec::new();
@@ -248,15 +285,11 @@ impl Case {
                 } else {
                     "regular file"
                 };
-                out.push_str(&format!(
-                    "{:o} {k} {}\n",
-                    self.recorded_mode(&p),
-                    p.to_string_lossy().replace(case.as_ref(), "<CASE>")
-                ));
+                out.push_str(&format!("{:o} {k} {}\n", self.recorded_mode(&p), shown(&p)));
                 if m.is_file() {
                     out.push_str(&format!(
                         "--- {}\n{}",
-                        p.to_string_lossy().replace(case.as_ref(), "<CASE>"),
+                        shown(&p),
                         fs::read_to_string(&p).unwrap_or_default()
                     ));
                 }
@@ -268,10 +301,11 @@ impl Case {
     }
 
     /// The recorded text of one run: exit, stdout, stderr and the trees the
-    /// scenario recorded, normalized as `regen-plan.sh` does.
+    /// scenario recorded, normalized as `regen-plan.sh` does (the pin temp
+    /// carries this process's pid, the mirror temp a random suffix).
     fn recorded(&self, o: &common::Outcome, trees: &[(&str, PathBuf)]) -> String {
         let case = self.dir.path().to_string_lossy();
-        let clean = |s: &str| s.replace(case.as_ref(), "<CASE>");
+        let clean = |s: &str| normalize_names(&s.replace(case.as_ref(), "<CASE>"));
         let mut out = format!(
             "exit={}\n--- stdout\n{}--- stderr\n{}",
             o.code,
@@ -373,6 +407,26 @@ fn pin_over_directory_fails_and_leaves_no_temp() {
             "temp pin left behind: {name}"
         );
     }
+}
+
+#[test]
+fn pin_write_failures_print_the_tools_line() {
+    // the pin dir cannot be created: the `install:` line, exit 1
+    let c = Case::new();
+    let ro = c.dir.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    let pins = ro.join("pins");
+    let pins_text = pins.to_string_lossy().into_owned();
+    let env = c.env(&[("NIXDEPLOY_CACHE_PIN_DIR", pins_text)]);
+    let o = run_case(&pin_args("pkg-a", HOST_A), &env, Some(&c.bin));
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    check_recording("pin-dir-uncreatable", &o, &c, &[("pins", pins)]);
+
+    // The temp write whose name is a directory cannot be staged for the
+    // Rust binary (its temp name carries its own pid, not the test's);
+    // `pin-temp-is-directory` is therefore recorded from the old shell
+    // only, and the line it prints is the one the code prints here.
 }
 
 fn apply_args(c: &Case) -> Vec<String> {
@@ -537,6 +591,39 @@ fn mirror_args(c: &Case, hosts: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn plan_package_pin_failure_is_named_and_other_lines_apply() {
+    // a package line whose pin fails (`mv -T` over a directory): stderr
+    // names the reason, exit 1, the plane line after it is still recorded
+    let c = Case::new();
+    c.results_std();
+    fs::write(
+        &c.plan,
+        "package|pkg-a|-|-|-|-|pkg-a-old|-\n\
+         plane|host-b|nixos|nixos|-|none|nixos-host-b|-\n",
+    )
+    .unwrap();
+    fs::create_dir_all(c.pins.join("pkg-a")).unwrap();
+    let o = run_case(&apply_args(&c), &c.env(&[]), Some(&c.bin));
+    check_recording(
+        "plan-package-pin-fails",
+        &o,
+        &c,
+        &[("targets", c.targets.clone()), ("pins", c.pins.clone())],
+    );
+    assert_eq!(o.code, 1);
+    assert!(
+        o.err.contains("mv: cannot overwrite directory"),
+        "{}",
+        o.err
+    );
+    let targets = fs::read_to_string(&c.targets).unwrap();
+    assert!(
+        targets.contains("\"host-b\""),
+        "the line after the failed package was not tried:\n{targets}"
+    );
+}
+
+#[test]
 fn mirror_request_matches_goldens() {
     // two matching hosts, one not matching
     let c = Case::new();
@@ -625,9 +712,7 @@ fn mirror_unwritable_spool_is_a_note_and_leaves_no_temp() {
     c.results_mirror();
     fs::write(&c.spool, "").unwrap();
     let o = run_case(&mirror_args(&c, &["host-a"]), &c.env(&[]), Some(&c.bin));
-    // The old note line goes to stderr and the exit is 0; the external
-    // `mkdir:` diagnostic of the old shell is not part of the function's
-    // own lines and is stripped in the recording.
+    // The `mkdir:` line and the note line go to stderr and the exit is 0.
     check_recording(
         "mirror-unwritable-spool",
         &o,
@@ -636,6 +721,28 @@ fn mirror_unwritable_spool_is_a_note_and_leaves_no_temp() {
     );
     assert_eq!(o.code, 0);
     assert!(o.err.contains("NIXDEPLOY_MIRROR_FAILED"), "{}", o.err);
+}
+
+#[test]
+fn mirror_spool_uncreatable_prints_mkdir_line_then_note() {
+    let c = Case::new();
+    c.results_mirror();
+    let ro = c.dir.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o500)).unwrap();
+    let spool = ro.join("spool");
+    let mut args = mirror_args(&c, &["host-a"]);
+    let pos = args.iter().position(|a| a == "--spool").unwrap();
+    args[pos + 1] = spool.to_string_lossy().into_owned();
+    let o = run_case(&args, &c.env(&[]), Some(&c.bin));
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o700)).unwrap();
+    check_recording("mirror-spool-uncreatable", &o, &c, &[("spool", spool)]);
+    assert_eq!(o.code, 0);
+    assert!(
+        o.err.contains("mkdir: cannot create directory"),
+        "{}",
+        o.err
+    );
 }
 
 #[test]

@@ -6,6 +6,11 @@
 //! order, no dedupe. The request is only ever a note: a failed write prints
 //! the old `NIXDEPLOY_MIRROR_FAILED` line to stderr and exits 0, and no
 //! matching host prints `NIXDEPLOY_MIRROR_SKIPPED`.
+//!
+//! Differences from the old shell (fixed, not to be changed back):
+//! (a) `--results` naming a directory: the shell's `[ -s dir ]` is true and its read loop gets nothing, so it ends SKIPPED with exit 0; this code exits 2 with "no realization results to mirror".
+//! (b) the shell matched hosts as words of `" $* "`, so a host argument containing a space also matched its parts; this code needs an exact match.
+//! (c) a host argument starting with `--` before `--` is a usage error here; the shell took it as a host.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -13,7 +18,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::publish::lease;
-use crate::util::terminated_lines;
+use crate::publish::pin::{create_dir_all_reporting, mv_error_line};
+use crate::util::{os_message, quoted_path, terminated_lines};
 
 const PROG: &str = "nixdeploy-build";
 const USAGE: &str =
@@ -127,6 +133,13 @@ fn failed_note(spool: &str) -> i32 {
     0
 }
 
+/// A failed write: the failing tool's own line first (the old shell printed
+/// it before the note), then the note; the exit stays 0.
+fn failed_with(line: String, spool: &str) -> i32 {
+    eprintln!("{line}");
+    failed_note(spool)
+}
+
 /// The old `fleet_celler_mirror_request` body, lease check included. Exit 1
 /// only without writer ownership, 2 for bad arguments, 0 otherwise.
 pub(crate) fn mirror_request(
@@ -189,8 +202,15 @@ pub(crate) fn mirror_request(
         return 0;
     }
     let spool_path = Path::new(spool);
-    if fs::create_dir_all(spool_path).is_err() {
-        return failed_note(spool);
+    if let Err((path, error)) = create_dir_all_reporting(spool_path) {
+        return failed_with(
+            format!(
+                "mkdir: cannot create directory {}: {}",
+                quoted_path(&path.to_string_lossy()),
+                os_message(&error)
+            ),
+            spool,
+        );
     }
     let mut body = format!("revision {revision}\n");
     for target in &targets {
@@ -200,6 +220,10 @@ pub(crate) fn mirror_request(
     let mut temp_path = None;
     for _ in 0..100u32 {
         let candidate = spool_path.join(mirror_temp_name());
+        let template = spool_path
+            .join(".request.XXXXXX")
+            .to_string_lossy()
+            .into_owned();
         let mut file = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -207,15 +231,43 @@ pub(crate) fn mirror_request(
         {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return failed_note(spool),
+            Err(e) => {
+                return failed_with(
+                    format!(
+                        "mktemp: failed to create file via template {}: {}",
+                        quoted_path(&template),
+                        os_message(&e)
+                    ),
+                    spool,
+                );
+            }
         };
         let written = file.write_all(body.as_bytes()).and_then(|()| file.flush());
         drop(file);
-        if written.is_err() {
+        if let Err(error) = written {
+            // The shell's redirect error for the temp write (see `pin`).
+            eprintln!(
+                "nixdeploy-build: {}: {}",
+                candidate.display(),
+                os_message(&error)
+            );
             let _ = fs::remove_file(&candidate);
             return failed_note(spool);
         }
-        if fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)).is_err() {
+        if let Err(error) = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644)) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "chmod: cannot access {}: {}",
+                    quoted_path(&candidate.to_string_lossy()),
+                    os_message(&error)
+                );
+            } else {
+                eprintln!(
+                    "chmod: changing permissions of {}: {}",
+                    quoted_path(&candidate.to_string_lossy()),
+                    os_message(&error)
+                );
+            }
             let _ = fs::remove_file(&candidate);
             return failed_note(spool);
         }
@@ -225,9 +277,11 @@ pub(crate) fn mirror_request(
     let Some(temp) = temp_path else {
         return failed_note(spool);
     };
-    if fs::rename(&temp, spool_path.join("request")).is_err() {
+    let dest = spool_path.join("request");
+    if let Err(error) = fs::rename(&temp, &dest) {
+        let line = mv_error_line(&temp, &dest, &error);
         let _ = fs::remove_file(&temp);
-        return failed_note(spool);
+        return failed_with(line, spool);
     }
     println!(
         "NIXDEPLOY_MIRROR_QUEUED targets={} revision={revision} request={spool}/request",

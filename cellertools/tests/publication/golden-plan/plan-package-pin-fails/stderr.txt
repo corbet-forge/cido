@@ -1,0 +1,1 @@
+mv: cannot overwrite directory '<CASE>/pins/pkg-a' with non-directory '<CASE>/pins/.pkg-a.<PIN>.next'

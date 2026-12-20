@@ -1,0 +1,1 @@
+install: cannot create directory '<CASE>/ro/pins': Permission denied
