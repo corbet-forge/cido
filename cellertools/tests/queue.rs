@@ -622,8 +622,10 @@ fn existing_queue_mode() {
 
 /// The GC root is added before the temp descriptor is written: the stub
 /// `nix-store` runs first and lists the queue, and at that point there is
-/// no `.request.*.tmp` and no `request-*.json`. After a success the request
-/// file is in place.
+/// no `.request.*.tmp` and no `request-*.json`. That is all this test
+/// proves about order; the temp-then-rename half (C2.2) is covered by
+/// `request_is_never_written_in_place`. After a success the queue holds
+/// exactly one request file (mode 0444) and no dot file.
 #[test]
 fn descriptor_written_after_the_gc_root() {
     let f = Fixture::new();
@@ -673,26 +675,189 @@ exit 0
         .expect("listing not recorded");
     assert!(
         !line.contains("request-"),
-        "a request-*.json existed before the rename: {line}"
+        "a request-*.json existed before the GC root: {line}"
     );
     assert!(
         !line.contains(".request."),
         "the temp descriptor existed before the GC root: {line}"
     );
-    let names: Vec<String> = fs::read_dir(sdir.join("queue"))
+    let names = queue_names(&queue);
+    let requests: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("request-") && n.ends_with(".json"))
+        .collect();
+    assert_eq!(requests.len(), 1, "queue after a success: {names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with(".request.")),
+        "a temp is left after a success: {names:?}"
+    );
+    let mode = fs::metadata(queue.join(requests[0]))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444, "request file mode");
+}
+
+fn queue_names(queue: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(queue)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
+    names.sort();
+    names
+}
+
+/// C2.2: the request file appears by rename only, never by a write in
+/// place. A different file already sits at the request's name (mode 0444).
+/// Written in place the run would fail on the write (or replace the file);
+/// with temp-then-rename it reaches the collision check, says so, and
+/// leaves the planted file and the queue otherwise untouched.
+#[test]
+fn request_is_never_written_in_place() {
+    let f = Fixture::new();
+    let first = f.scenario("full-404", MAIN_TARGETS);
+    let body = f.curl_body("curl-404.json", "{\"error\":\"not found\"}\n");
+    let o1 = f.run_q(&first, &[("STUB_CURL_BODY", body.clone())], &[]);
+    assert_eq!(o1.code, 0, "{}", o1.err);
+    let planted_name = queue_names(&first.join("queue"))
+        .into_iter()
+        .find(|n| n.starts_with("request-"))
+        .unwrap();
+    let sdir = f.scenario("in-place", MAIN_TARGETS);
+    let queue = sdir.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let planted = queue.join(&planted_name);
+    fs::write(&planted, "{\"different\":1}\n").unwrap();
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o444)).unwrap();
+    let o = f.run_q(&sdir, &[("STUB_CURL_BODY", body)], &[]);
+    assert_eq!(o.code, 1, "{}", o.err);
     assert!(
-        names
-            .iter()
-            .any(|n| n.starts_with("request-") && n.ends_with(".json")),
-        "no request file after a success: {names:?}"
+        o.err.contains("request ID collision"),
+        "no collision report: {}",
+        o.err
+    );
+    assert_eq!(fs::read_to_string(&planted).unwrap(), "{\"different\":1}\n");
+    let names = queue_names(&queue);
+    assert!(
+        !names.iter().any(|n| n.starts_with(".request.")),
+        "temp left behind: {names:?}"
     );
 }
 
+/// `nix-store` stub that adds the root and then makes the queue directory
+/// read-only: the root is accepted, the temp descriptor cannot be written.
+fn lock_queue_after_root(f: &Fixture) {
+    stub(
+        &f.bin,
+        "nix-store",
+        r#"root=
+target=
+prev=
+for a in "$@"; do
+  if [ "$prev" = "--add-root" ]; then root=$a; fi
+  if [ "$prev" = "-r" ]; then target=$a; fi
+  prev=$a
+done
+ln -sf "$target" "$root"
+chmod 0555 "$STUB_QUEUE_DIR"
+exit 0
+"#,
+    );
+}
+
+/// Gives the queue directory its write bit back, also when a test panics,
+/// so the temporary directory can be removed.
+struct Unlock(PathBuf);
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o770));
+    }
+}
+
+/// A read-only directory does not stop root; the write-failure tests then
+/// have nothing to observe.
+fn running_as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self")
+        .map(|m| m.uid() == 0)
+        .unwrap_or(false)
+}
+
+/// The root added by this run is removed when the descriptor cannot be
+/// written; no temp and no request file is left; exit 1.
+#[test]
+fn a_failed_write_removes_the_root_this_run_added() {
+    if running_as_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let sdir = f.scenario("write-fails", MAIN_TARGETS);
+    let queue = sdir.join("queue");
+    let _unlock = Unlock(queue.clone());
+    lock_queue_after_root(&f);
+    let body = f.curl_body("curl-404.json", "{\"error\":\"not found\"}\n");
+    let o = f.run_q(
+        &sdir,
+        &[
+            ("STUB_CURL_BODY", body),
+            ("STUB_QUEUE_DIR", queue.to_string_lossy().into_owned()),
+        ],
+        &[],
+    );
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(
+        queue_names(&queue).iter().all(|n| n == "gcroots"),
+        "queue holds more than gcroots: {:?}",
+        queue_names(&queue)
+    );
+    let roots = queue_names(&queue.join("gcroots"));
+    assert!(roots.is_empty(), "root left behind: {roots:?}");
+}
+
+/// An identical earlier run owns the same root name for a request that is
+/// still queued. A later run whose write fails must not delete that root.
+#[test]
+fn a_failed_write_keeps_a_root_an_earlier_run_made() {
+    if running_as_root() {
+        return;
+    }
+    let f = Fixture::new();
+    let sdir = f.scenario("write-fails-twice", MAIN_TARGETS);
+    let queue = sdir.join("queue");
+    let body = f.curl_body("curl-404.json", "{\"error\":\"not found\"}\n");
+    let o1 = f.run_q(&sdir, &[("STUB_CURL_BODY", body.clone())], &[]);
+    assert_eq!(o1.code, 0, "{}", o1.err);
+    let roots_before = queue_names(&queue.join("gcroots"));
+    assert_eq!(roots_before.len(), 1, "{roots_before:?}");
+    let requests_before = queue_names(&queue);
+    // A real caller uses a fresh run dir.
+    let _ = fs::remove_file(sdir.join("run/result-targets"));
+    let _unlock = Unlock(queue.clone());
+    lock_queue_after_root(&f);
+    let o2 = f.run_q(
+        &sdir,
+        &[
+            ("STUB_CURL_BODY", body),
+            ("STUB_QUEUE_DIR", queue.to_string_lossy().into_owned()),
+        ],
+        &[],
+    );
+    assert_eq!(o2.code, 1, "{}", o2.err);
+    assert_eq!(
+        queue_names(&queue.join("gcroots")),
+        roots_before,
+        "the earlier request's GC root was removed"
+    );
+    assert_eq!(queue_names(&queue), requests_before);
+}
+
 /// After each failure the temp descriptor and the stable temp file are gone.
+/// (`nixstore-fail` fails before any temp is written, so there it holds by
+/// construction; the write failure itself is covered by
+/// `a_failed_write_removes_the_root_this_run_added`.)
 #[test]
 fn temps_gone_after_failures() {
     type Setup = Box<dyn Fn(&Fixture, &Path) -> Vec<(String, String)>>;

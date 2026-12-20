@@ -19,10 +19,15 @@
 //! The request id is computed in memory, the GC root is added under that
 //! id, and only then is the temp descriptor written and renamed. The temp
 //! is removed on every failure path, and a root added before a failed
-//! write is removed again. Without `unsafe` and without a new crate no
-//! signal handler can be installed, so SIGHUP/SIGINT/SIGTERM cannot be
-//! trapped the way the old `trap ... EXIT HUP INT TERM` did; the window is
-//! the write-to-rename span only (see the report).
+//! write is removed again, but only if this run created it: the root name
+//! comes from the body alone, so an identical earlier run may own the same
+//! root for a request that is still queued, and that root is never removed.
+//! Without `unsafe` and without a new crate no signal handler can be
+//! installed, so SIGHUP/SIGINT/SIGTERM cannot be trapped the way the old
+//! `trap ... EXIT HUP INT TERM` did. A kill between the root and the temp
+//! write strands a root with no request file; a kill between the temp write
+//! and the rename strands the root and a 0444 `.request.<pid>.tmp` (see the
+//! report).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -482,6 +487,10 @@ pub fn run_queue(args: &[String]) -> i32 {
     // 8. GC root, named by the id, before the temp descriptor exists: a kill
     // in this span strands no temp file.
     let root = gcroots.join(format!("{request_id}-targets"));
+    // The name is the same for an identical earlier run, whose request may
+    // still be queued; `--add-root` is idempotent on it. Remember whether it
+    // was ours to create.
+    let root_existed = lexists(&root);
     let mut store_cmd = Command::new("nix-store");
     store_cmd
         .arg("--add-root")
@@ -497,7 +506,9 @@ pub fn run_queue(args: &[String]) -> i32 {
     // 9. Temp descriptor (mode 0444), then the collision check and rename.
     if !write_request_file(&tmp_s, &text) {
         let _ = fs::remove_file(&tmp);
-        let _ = fs::remove_file(&root);
+        if !root_existed {
+            let _ = fs::remove_file(&root);
+        }
         return 1;
     }
     let dest = queue.join(format!("{request_id}.json"));
