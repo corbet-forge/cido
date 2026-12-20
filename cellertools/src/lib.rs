@@ -1,5 +1,6 @@
 //! Operational tools around a Celler Nix binary cache, one binary with subcommands:
-//! `bootstrap`, `push`, `mirrorpush`, `fleetsync` and `fleetmirror`.
+//! `bootstrap`, `push`, `push-realized`, `seed`, `mirrorpush`, `fleetsync` and
+//! `fleetmirror`.
 
 pub mod bootstrap;
 pub mod fleet;
@@ -22,7 +23,9 @@ commands:
   descriptor       write one immutable schema-v2 queue request and print its id
   targets-hosts    the sorted host names of a targets file
   targets-planes   the sorted unique plane names of a targets file
-  partial          exit 0 when a publication is partial (settings in the environment)";
+  partial          exit 0 when a publication is partial (settings in the environment)
+  push-realized    push the realized closures of a results file into the fleet cache and verify them
+  seed             archive the flake inputs of a commit into the fleet cache";
 
 /// The whole program: `args` are the arguments after the program name; the result is the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
@@ -32,6 +35,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     match command.as_str() {
         "bootstrap" => bootstrap::run_bootstrap(rest),
+        "push-realized" => publish::realized::run_push_realized(rest),
+        "seed" => publish::seed::run_seed(rest),
         "push" => push::run_push(rest),
         "mirrorpush" => mirrorpush::run_mirrorpush(rest),
         "fleetsync" => fleet::run_fleetsync(),

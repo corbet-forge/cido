@@ -1,0 +1,507 @@
+//! `push-realized` and `seed` against stub `celler` and `nix` programs, compared
+//! with the recordings the old shell made (`publication/regen-push.sh`, goldens in
+//! `publication/golden-push/`). The stubs append one line per call (argv
+//! space-joined, the config dir replaced by `<CONFIG>`) and copy the config text;
+//! the token value is never read by cellertools and reaches no argv.
+
+mod common;
+use common::{run, stub};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const FLAKE: &str = "git+file:///some/repo?rev=0123456789abcdef0123456789abcdef01234567&shallow=1";
+const URL: &str = "http://cache.invalid:8080";
+const TOKEN_VALUE: &str = "secret-token-value";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    bin: PathBuf,
+    log: PathBuf,
+    config_copy: PathBuf,
+    lock: PathBuf,
+    token: PathBuf,
+    results: PathBuf,
+    credentials: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let log = root.join("calls.log");
+        let config_copy = root.join("config.copy");
+        let celler_body = r#"{
+  printf 'celler'
+  for a in "$@"; do printf ' %s' "$a"; done
+  printf ' xdg=<CONFIG>\n'
+  printf 'env:'
+  env | while IFS='=' read -r n _v; do
+    case "$n" in
+      CALL_LOG|CONFIG_COPY|STUB_*|XDG_CONFIG_HOME|PATH) printf ' %s' "$n" ;;
+    esac
+  done | sort | tr '\n' ' ' | sed 's/ $//'
+  printf '\n'
+} >> "$CALL_LOG"
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+  printf '%s\n' "--- config begin" >> "$CONFIG_COPY"
+  cat "$XDG_CONFIG_HOME/celler/config.toml" >> "$CONFIG_COPY"
+  printf '%s\n' "--- config end" >> "$CONFIG_COPY"
+fi
+exit "${STUB_CELLER_RC:-0}"
+"#;
+        stub(&bin, "celler", celler_body);
+        let nix_body = r#"{
+  printf 'nix'
+  for a in "$@"; do printf ' %s' "$a"; done
+  printf '\n'
+} >> "$CALL_LOG"
+case "$1 ${2:-}" in
+  "flake archive")
+    printf '%s\n' "$STUB_ARCHIVE_JSON"
+    ;;
+  "build --no-link")
+    printf '%s\n' "$STUB_BUILD_OUT"
+    ;;
+  "path-info --store")
+    case " $* " in
+      *"${STUB_VERIFY_FAIL:-__never__}"*) exit 1 ;;
+    esac
+    ;;
+esac
+exit "${STUB_NIX_RC:-0}"
+"#;
+        stub(&bin, "nix", nix_body);
+        // The installable build lands the client at <out>/bin/celler.
+        let out_bin = root.join("out/bin");
+        fs::create_dir_all(&out_bin).unwrap();
+        fs::copy(bin.join("celler"), out_bin.join("celler")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(out_bin.join("celler"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lock = root.join("lock");
+        fs::create_dir(&lock).unwrap();
+        fs::write(lock.join("owner"), "lock-owner-1\n").unwrap();
+        let token = root.join("celler.token");
+        fs::write(&token, format!("{TOKEN_VALUE}\n")).unwrap();
+        let results = root.join("results");
+        fs::write(
+            &results,
+            "id-a|label a|/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a\n\
+             id-b|label b|/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b\n\
+             id-c|label c|/nix/store/cccccccccccccccccccccccccccccccc-pkg-c\n",
+        )
+        .unwrap();
+        let credentials = root.join("credentials");
+        fs::create_dir(&credentials).unwrap();
+        fs::write(credentials.join("celler.token"), format!("{TOKEN_VALUE}\n")).unwrap();
+        Fixture {
+            dir,
+            bin,
+            log,
+            config_copy,
+            lock,
+            token,
+            results,
+            credentials,
+        }
+    }
+
+    fn env(&self, extra: &[(&str, String)]) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = vec![
+            ("CALL_LOG".into(), self.log.to_string_lossy().into_owned()),
+            (
+                "CONFIG_COPY".into(),
+                self.config_copy.to_string_lossy().into_owned(),
+            ),
+            (
+                "STUB_ARCHIVE_JSON".into(),
+                "{\"version\":1,\"nodes\":{\"root\":{\"path\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a\"},\"nixpkgs\":{\"locked\":{\"path\":\"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b\"},\"inputs\":[\"/nix/store/cccccccccccccccccccccccccccccccc-pkg-c\"]},\"duplicate\":{\"path\":\"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b\"}}}"
+                    .to_owned(),
+            ),
+            (
+                "STUB_BUILD_OUT".into(),
+                self.dir.path().join("out").to_string_lossy().into_owned(),
+            ),
+            ("STUB_CELLER_RC".into(), "0".into()),
+            ("STUB_VERIFY_FAIL".into(), String::new()),
+            (
+                "STUB_CONFIG_PATHS".into(),
+                format!(
+                    "{} {}",
+                    self.token.display(),
+                    self.results.display()
+                ),
+            ),
+            ("FLEET_CACHE_LOCK".into(), self.lock.to_string_lossy().into_owned()),
+            ("TMPDIR".into(), self.dir.path().to_string_lossy().into_owned()),
+        ];
+        for (k, v) in extra {
+            env.push(((*k).to_owned(), v.clone()));
+        }
+        env
+    }
+
+    fn recorded(&self, o: &common::Outcome) -> String {
+        let work = self.dir.path().to_string_lossy();
+        let calls = fs::read_to_string(&self.log).unwrap_or_default();
+        let mut clean = String::new();
+        for line in calls.lines() {
+            let line = line.replace(
+                &format!("{} ", self.bin.join("celler").display()),
+                "celler ",
+            );
+            let line = line.replace(
+                &format!("{} ", self.dir.path().join("out/bin/celler").display()),
+                "celler ",
+            );
+            let line = line.replace(&format!("{} ", self.bin.join("nix").display()), "nix ");
+            clean.push_str(&line);
+            clean.push('\n');
+        }
+        let mut s = format!(
+            "exit={}\n--- stdout\n{}--- stderr\n{}--- calls\n{}",
+            o.code, o.out, o.err, clean
+        );
+        if let Ok(cfg) = fs::read_to_string(&self.config_copy) {
+            s.push_str(&cfg);
+        }
+        // The work directory and the stub PATH prefix become <WORK>, as in regen.
+        s.replace(work.as_ref(), "<WORK>")
+    }
+
+    fn golden(&self, name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/publication/golden-push")
+            .join(format!("{name}.txt"));
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("golden {name}: {e}"))
+    }
+
+    fn check(&self, name: &str, o: &common::Outcome) {
+        let got = self.recorded(o);
+        let want = self.golden(name);
+        assert_eq!(got, want, "recording {name} differs from the old shell");
+    }
+}
+
+fn push_realized_args(f: &Fixture) -> Vec<String> {
+    vec![
+        "push-realized".into(),
+        "--results".into(),
+        f.results.to_string_lossy().into_owned(),
+        "--url".into(),
+        URL.into(),
+        "--token-file".into(),
+        f.token.to_string_lossy().into_owned(),
+        "--client".into(),
+        f.bin.join("celler").to_string_lossy().into_owned(),
+        "--lock-owner".into(),
+        "lock-owner-1".into(),
+    ]
+}
+
+fn run_with(f: &Fixture, args: &[&str], extra: &[(&str, String)]) -> common::Outcome {
+    let env = f.env(extra);
+    let refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    run(args, &refs, Some(&f.bin), "")
+}
+
+#[test]
+fn push_success_three_paths() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("push-success", &o);
+}
+
+#[test]
+fn push_failure() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_CELLER_RC", "7".into())]);
+    f.check("push-failure", &o);
+}
+
+#[test]
+fn verify_failure() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_VERIFY_FAIL", "pkg-b".into())]);
+    f.check("verify-failure", &o);
+}
+
+#[test]
+fn refuse_relative_token() {
+    let f = Fixture::new();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--token-file").unwrap();
+    args[pos + 1] = "relative.token".into();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-relative-token", &o);
+}
+
+#[test]
+fn refuse_unreadable_token() {
+    let f = Fixture::new();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--token-file").unwrap();
+    args[pos + 1] = f
+        .dir
+        .path()
+        .join("absent.token")
+        .to_string_lossy()
+        .into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-unreadable-token", &o);
+}
+
+#[test]
+fn refuse_empty_results() {
+    let f = Fixture::new();
+    let empty = f.dir.path().join("empty-results");
+    fs::write(&empty, "").unwrap();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--results").unwrap();
+    args[pos + 1] = empty.to_string_lossy().into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-empty-results", &o);
+}
+
+#[test]
+fn refuse_absent_client() {
+    let f = Fixture::new();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--client").unwrap();
+    args[pos + 1] = f.bin.join("absent").to_string_lossy().into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("refuse-absent-client", &o);
+}
+
+#[test]
+fn lease_owner_absent() {
+    let f = Fixture::new();
+    let mut args = push_realized_args(&f);
+    let pos = args.iter().position(|a| a == "--lock-owner").unwrap();
+    args.remove(pos);
+    args.remove(pos);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("lease-owner-absent", &o);
+}
+
+#[test]
+fn lease_record_absent() {
+    let f = Fixture::new();
+    fs::remove_file(f.lock.join("owner")).unwrap();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("lease-record-absent", &o);
+}
+
+#[test]
+fn lease_other_owner() {
+    let f = Fixture::new();
+    fs::write(f.lock.join("owner"), "another-owner\n").unwrap();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("lease-other-owner", &o);
+}
+
+fn seed_args(f: &Fixture, extra: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "seed".to_string(),
+        "--flake".into(),
+        FLAKE.into(),
+        "--url".into(),
+        URL.into(),
+        "--token-file".into(),
+        f.credentials
+            .join("celler.token")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    args
+}
+
+#[test]
+fn seed_no_token() {
+    let f = Fixture::new();
+    let mut args = seed_args(&f, &[]);
+    let pos = args.iter().position(|a| a == "--token-file").unwrap();
+    args[pos + 1] = f
+        .dir
+        .path()
+        .join("no-credentials/celler.token")
+        .to_string_lossy()
+        .into_owned();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("seed-no-token", &o);
+}
+
+#[test]
+fn seed_success() {
+    let f = Fixture::new();
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    f.check("seed-success", &o);
+}
+
+#[test]
+fn seed_no_paths() {
+    let f = Fixture::new();
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(
+        &f,
+        &arg_refs,
+        &[("STUB_ARCHIVE_JSON", "{\"version\":1,\"nodes\":{}}".into())],
+    );
+    f.check("seed-no-paths", &o);
+}
+
+#[test]
+fn seed_client_built() {
+    let f = Fixture::new();
+    let extra = [
+        "--client-installable",
+        "git+https://example.invalid/nixcache?rev=0123456789abcdef0123456789abcdef01234567#packages.x86_64-linux.celler",
+    ];
+    let args = seed_args(&f, &extra);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    // No celler on PATH: only the nix stub directory is prepended.
+    let nix_only = f.dir.path().join("nix-only");
+    fs::create_dir(&nix_only).unwrap();
+    fs::copy(f.bin.join("nix"), nix_only.join("nix")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(nix_only.join("nix"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = f.env(&[]);
+    let refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    let o = run(&arg_refs, &refs, Some(&nix_only), "");
+    f.check("seed-client-built", &o);
+}
+
+#[test]
+fn seed_push_failure_exit_is_the_clients() {
+    let f = Fixture::new();
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_CELLER_RC", "5".into())]);
+    // The recordings of the old shell keep xargs' 123; the brief mandates the
+    // client's own exit code for the new binary. Everything else is equal.
+    let want = f.golden("seed-push-failure").replace("exit=123", "exit=5");
+    assert_eq!(f.recorded(&o), want);
+}
+
+/// The token value never appears in any recorded argv, and the stub recorded
+/// only the names of the environment variables it was started with.
+#[test]
+fn token_value_never_in_argv_or_env_names() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(
+        !calls.contains(TOKEN_VALUE),
+        "token value in argv log:\n{calls}"
+    );
+    assert!(
+        calls.contains("env: CALL_LOG STUB_VERIFY_FAIL STUB_CELLER_RC XDG_CONFIG_HOME STUB_CONFIG_PATHS CONFIG_COPY STUB_BUILD_OUT STUB_ARCHIVE_JSON PATH"),
+        "stub env names differ:\n{calls}"
+    );
+    let cfg = fs::read_to_string(&f.config_copy).unwrap_or_default();
+    assert!(!cfg.contains(TOKEN_VALUE), "token value in config:\n{cfg}");
+}
+
+/// A seed path list whose arguments exceed 128 KiB is split into further push
+/// calls, in order, each below the limit. The archive JSON is read by the stub
+/// `nix` from a file, not the environment (whose size the exec would refuse).
+#[test]
+fn seed_splits_the_path_list_into_two_calls() {
+    let f = Fixture::new();
+    // 2600 paths of 60 bytes: one call cannot hold them under 128 KiB.
+    let long = format!("/nix/store/{}", "a".repeat(45));
+    let mut nodes = String::new();
+    for i in 0..2600 {
+        if i > 0 {
+            nodes.push(',');
+        }
+        nodes.push_str(&format!("\"n{i:05}\":{{\"path\":\"{long}{i:05}\"}}"));
+    }
+    let json_file = f.dir.path().join("archive.json");
+    fs::write(&json_file, format!("{{\"nodes\":{{{nodes}}}}}")).unwrap();
+    // The stub nix reads the archive JSON from $STUB_ARCHIVE_FILE when set.
+    let nix = f.bin.join("nix");
+    let mut body = fs::read_to_string(&nix).unwrap();
+    let needle = "printf '%s\\n' \"$STUB_ARCHIVE_JSON\"";
+    assert!(body.contains(needle), "stub nix body:\n{body}");
+    body = body.replace(
+        needle,
+        "if [ -n \"${STUB_ARCHIVE_FILE:-}\" ]; then cat \"$STUB_ARCHIVE_FILE\"; else printf '%s\\n' \"$STUB_ARCHIVE_JSON\"; fi",
+    );
+    fs::write(&nix, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(
+        &f,
+        &arg_refs,
+        &[(
+            "STUB_ARCHIVE_FILE",
+            json_file.to_string_lossy().into_owned(),
+        )],
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    let pushes: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("celler push"))
+        .collect();
+    assert_eq!(pushes.len(), 2, "expected two push calls:\n{calls}");
+    for line in &pushes {
+        assert!(line.len() < 128 * 1024 + 512, "push call above the limit");
+    }
+}
+
+/// After a failed push the private config directory is gone.
+#[test]
+fn temp_config_is_gone_after_a_push_failure() {
+    let f = Fixture::new();
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[("STUB_CELLER_RC", "7".into())]);
+    assert_eq!(o.code, 1);
+    let leftovers: Vec<_> = fs::read_dir(f.dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("celler-config.")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "config left behind: {leftovers:?}");
+}

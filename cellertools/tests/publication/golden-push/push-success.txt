@@ -1,0 +1,12 @@
+exit=0
+--- stdout
+--- stderr
+--- calls
+celler push -j 3 --ignore-upstream-cache-filter srv:fleet /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b /nix/store/cccccccccccccccccccccccccccccccc-pkg-c xdg=<CONFIG>
+env: CALL_LOG STUB_VERIFY_FAIL STUB_CELLER_RC XDG_CONFIG_HOME STUB_CONFIG_PATHS CONFIG_COPY STUB_BUILD_OUT STUB_ARCHIVE_JSON PATH
+nix path-info --store http://cache.invalid:8080/fleet -r /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b /nix/store/cccccccccccccccccccccccccccccccc-pkg-c
+--- config begin
+[servers.srv]
+endpoint = "http://cache.invalid:8080"
+token-file = "<WORK>/celler.token"
+--- config end

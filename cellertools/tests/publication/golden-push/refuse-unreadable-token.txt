@@ -1,0 +1,5 @@
+exit=2
+--- stdout
+--- stderr
+nixdeploy-build: no Celler push token: <WORK>/absent.token
+--- calls

@@ -1,0 +1,5 @@
+exit=2
+--- stdout
+--- stderr
+nixdeploy-build: the Celler token path must be absolute
+--- calls

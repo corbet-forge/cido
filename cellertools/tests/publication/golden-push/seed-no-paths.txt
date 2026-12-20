@@ -1,0 +1,5 @@
+exit=1
+--- stdout
+--- stderr
+--- calls
+nix flake archive --json git+file:///some/repo?rev=0123456789abcdef0123456789abcdef01234567&shallow=1

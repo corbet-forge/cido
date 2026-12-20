@@ -1,0 +1,208 @@
+//! `push-realized`: the old `fleet_celler_realized` (fleet-build-phases.sh) with
+//! the reader of `fleet_realized_path`. Pushes every realized closure into the
+//! Celler cache `srv:fleet` under the writer lease, then reads them back the way
+//! a consumer does. The push token is named by file in a private client
+//! configuration and never appears on a command line. The `celler` client is run
+//! directly: no retry, and a failed push is a failure (unlike the `push`
+//! subcommand's default).
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::publish::lease;
+use crate::util::{run, run_quiet, terminated_lines};
+
+const PROG: &str = "nixdeploy-build";
+
+/// A private configuration directory (`celler-config.XXXXXX` under TMPDIR or
+/// /tmp, mode 0700) holding `celler/config.toml` with exactly the two lines the
+/// old script wrote. Removed on drop, on success and on failure alike.
+pub struct PushConfig {
+    dir: PathBuf,
+}
+
+impl PushConfig {
+    pub fn new(url: &str, token_file: &str) -> Option<PushConfig> {
+        let base = std::env::var("TMPDIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/tmp".to_owned());
+        let base = Path::new(&base);
+        for attempt in 0..100u32 {
+            let dir = base.join(format!("celler-config.{}-{}", std::process::id(), attempt));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                    let celler_dir = dir.join("celler");
+                    if fs::create_dir(&celler_dir).is_err() {
+                        let _ = fs::remove_dir(&dir);
+                        return None;
+                    }
+                    let text = format!(
+                        "[servers.srv]\nendpoint = \"{url}\"\ntoken-file = \"{token_file}\"\n"
+                    );
+                    let file = celler_dir.join("config.toml");
+                    if fs::write(&file, text).is_err() {
+                        let _ = fs::remove_file(&file);
+                        let _ = fs::remove_dir(&celler_dir);
+                        let _ = fs::remove_dir(&dir);
+                        return None;
+                    }
+                    return Some(PushConfig { dir });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for PushConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.dir.join("celler").join("config.toml"));
+        let _ = fs::remove_dir(self.dir.join("celler"));
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+/// Append one argument batch to a push call's argv total (the fixed prefix plus
+/// the paths), so the total stays below `limit` bytes; split only when a batch
+/// would not fit. Returns the paths of the first batch.
+pub fn take_batch<'a>(paths: &'a [&'a str], base: usize, limit: usize) -> &'a [&'a str] {
+    let mut used = base;
+    let mut n = 0;
+    for p in paths {
+        let cost = p.len() + 1;
+        if n > 0 && used + cost >= limit {
+            break;
+        }
+        used += cost;
+        n += 1;
+    }
+    &paths[..n]
+}
+
+/// The third `|` field of each terminated line of the results file, in file
+/// order, no dedupe (the old `while IFS='|' read -r _id _label target`).
+/// A last line without a newline ends the loop before it, as `read` does.
+pub fn realized_paths(text: &str) -> Vec<String> {
+    terminated_lines(text)
+        .iter()
+        .map(|line| {
+            let mut fields = line.splitn(3, '|');
+            fields.next();
+            fields.next();
+            fields.next().unwrap_or("").to_owned()
+        })
+        .collect()
+}
+
+fn is_readable(path: &str) -> bool {
+    // `[ -r file ]`: a directory is readable too; the old test passes for one.
+    fs::metadata(path).is_ok() && Path::new(path).exists()
+}
+
+fn is_nonempty_file(path: &str) -> bool {
+    // `[ -s file ]`: exists and has a size greater than zero.
+    fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+fn is_executable(path: &str) -> bool {
+    // `[ -x file ]`.
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path)
+        .map(|m| m.mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].as_str())
+}
+
+pub fn run_push_realized(args: &[String]) -> i32 {
+    let results = option(args, "--results");
+    let url = option(args, "--url");
+    let token_file = option(args, "--token-file");
+    let client = option(args, "--client");
+    let lock_owner = option(args, "--lock-owner");
+    let (Some(results), Some(url), Some(token_file), Some(client)) =
+        (results, url, token_file, client)
+    else {
+        eprintln!("usage: cellertools push-realized --results FILE --url URL --token-file PATH --client PATH [--lock-owner VALUE]");
+        return 2;
+    };
+
+    // The order and exit codes are the old function's: lease (1), token path not
+    // absolute (2), token unreadable (2), results empty or absent (2), client
+    // not executable (2).
+    let rc = lease::assert_owned(Path::new(&lease::lock_dir()), lock_owner);
+    if rc != 0 {
+        return rc;
+    }
+    if !token_file.starts_with('/') {
+        eprintln!("{PROG}: the Celler token path must be absolute");
+        return 2;
+    }
+    if !is_readable(token_file) {
+        eprintln!("{PROG}: no Celler push token: {token_file}");
+        return 2;
+    }
+    if !is_nonempty_file(results) {
+        eprintln!("{PROG}: no realization results to cache");
+        return 2;
+    }
+    if !is_executable(client) {
+        eprintln!("{PROG}: no celler client: {client}");
+        return 2;
+    }
+
+    let text = match fs::read_to_string(results) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln!("{PROG}: no realization results to cache");
+            return 2;
+        }
+    };
+    let paths = realized_paths(&text);
+
+    let config = match PushConfig::new(url, token_file) {
+        Some(c) => c,
+        None => return 1,
+    };
+    let mut cmd = Command::new(client);
+    cmd.arg("push")
+        .arg("-j")
+        .arg("3")
+        .arg("--ignore-upstream-cache-filter")
+        .arg("srv:fleet")
+        .args(&paths)
+        .env("XDG_CONFIG_HOME", config.dir());
+    let push_rc = run(&mut cmd);
+    drop(config);
+    if push_rc != 0 {
+        eprintln!("{PROG}: the Celler push failed");
+        return 1;
+    }
+
+    let mut verify = Command::new("nix");
+    verify
+        .arg("path-info")
+        .arg("--store")
+        .arg(format!("{url}/fleet"))
+        .arg("-r")
+        .args(&paths);
+    if run_quiet(&mut verify) != 0 {
+        eprintln!("{PROG}: Celler consumer verification failed");
+        return 1;
+    }
+    0
+}

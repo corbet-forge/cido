@@ -1,0 +1,13 @@
+exit=0
+--- stdout
+--- stderr
+--- calls
+nix build --no-link --print-out-paths git+https://example.invalid/nixcache?rev=0123456789abcdef0123456789abcdef01234567#packages.x86_64-linux.celler
+nix flake archive --json git+file:///some/repo?rev=0123456789abcdef0123456789abcdef01234567&shallow=1
+celler push -j 3 --ignore-upstream-cache-filter srv:fleet /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-a /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-b xdg=<CONFIG>
+env: CALL_LOG STUB_VERIFY_FAIL STUB_CELLER_RC XDG_CONFIG_HOME STUB_CONFIG_PATHS CONFIG_COPY STUB_BUILD_OUT STUB_ARCHIVE_JSON PATH
+--- config begin
+[servers.srv]
+endpoint = "http://cache.invalid:8080"
+token-file = "<WORK>/credentials/celler.token"
+--- config end
