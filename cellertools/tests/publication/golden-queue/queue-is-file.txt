@@ -1,0 +1,11 @@
+exit=1
+--- stdout
+--- stderr
+install: cannot create directory ‘<WORK>/queue-is-file/queue’: File exists
+install: cannot create directory ‘<WORK>/queue-is-file/queue’: Not a directory
+--- calls
+nix build --impure --expr builtins.path { path = builtins.getEnv "NIXDEPLOY_TARGETS_FILE"; name = "nixdeploy-targets.json"; recursive = false; } --out-link <WORK>/queue-is-file/run/result-targets
+nix-env: NIXDEPLOY_TARGETS_FILE=<WORK>/queue-is-file/targets.json
+--- tree
+--- queue-mode
+644

@@ -504,6 +504,58 @@ fn bad_200_cases() {
     }
 }
 
+/// The queue directory cannot be created: a regular file holds its name.
+/// The old run exits 1 and prints install's own lines; the new one exits 1
+/// with one line of its own (declared: not byte-equal). Everything else of
+/// the recording (stdout, calls, tree, the file's mode) is equal. A regular
+/// file stops root too, so the scenario holds when the suite runs as root.
+#[test]
+fn queue_is_file() {
+    let f = Fixture::new();
+    let sdir = f.scenario("queue-is-file", MAIN_TARGETS);
+    let queue = sdir.join("queue");
+    fs::write(&queue, "not a directory\n").unwrap();
+    fs::set_permissions(&queue, fs::Permissions::from_mode(0o644)).unwrap();
+    let body = f.curl_body("curl-404.json", "{\"error\":\"not found\"}\n");
+    clear_log(&f);
+    let o = f.run_q(&sdir, &[("STUB_CURL_BODY", body)], &[]);
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(
+        o.err.starts_with("nixdeploy-build: ") && o.err.contains("queue") && o.err.ends_with('\n'),
+        "one line naming the path: {:?}",
+        o.err
+    );
+    assert_eq!(o.err.lines().count(), 1, "{:?}", o.err);
+    let want = read_golden("queue-is-file");
+    assert!(want.starts_with("exit=1\n"), "the old run exits 1");
+    let old_err = want
+        .split("--- stderr\n")
+        .nth(1)
+        .and_then(|r| r.split("--- calls\n").next())
+        .unwrap_or_default();
+    assert!(!old_err.is_empty(), "the old run prints its own error");
+    let strip = |s: &str| -> String {
+        let mut out = String::new();
+        let mut in_err = false;
+        for line in s.lines() {
+            if line == "--- stderr" {
+                in_err = true;
+                out.push_str("--- stderr\n<own line>\n");
+                continue;
+            }
+            if line == "--- calls" {
+                in_err = false;
+            }
+            if !in_err {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    };
+    assert_eq!(strip(&f.recorded(&sdir, &o)), strip(&want));
+}
+
 #[test]
 fn outlink_present() {
     let f = Fixture::new();

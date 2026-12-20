@@ -39,6 +39,7 @@ use crate::publish::descriptor::{
 };
 use crate::publish::json::parse;
 use crate::publish::lease;
+use crate::util::os_message;
 
 pub const QUEUE_USAGE: &str = "usage: cellertools queue --targets FILE --out-link PATH --queue-dir DIR --stable-url URL --lock-owner VALUE --selected N [--built-at TIME]";
 
@@ -275,7 +276,14 @@ fn rooted_targets(targets_file: &str, out_link: &str) -> Option<String> {
 /// chmod the group could not undo by removing entries). Parents that
 /// already exist keep their mode. A leaf (or parent) that is a regular
 /// file fails. Symlinks are followed, as `install` follows them.
-fn ensure_dir_0770(path: &Path) -> bool {
+///
+/// A failed create or chmod is an error, as `install` exits 1 when it
+/// cannot change the mode (also when the mode is already right but the
+/// directory is someone else's). The error names the path and the io
+/// error; the caller prints it as one line. That line is not byte-equal to
+/// install's own message (declared, like the bad-200 line).
+fn ensure_dir_0770(path: &Path) -> Result<(), String> {
+    let fail = |at: &Path, e: &std::io::Error| format!("{}: {}", at.display(), os_message(e));
     // Collect the missing suffix (leaf first).
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut p = path.to_path_buf();
@@ -290,34 +298,27 @@ fn ensure_dir_0770(path: &Path) -> bool {
         }
     }
     for dir in missing.iter().rev() {
-        if fs::create_dir(dir).is_err() {
+        if let Err(e) = fs::create_dir(dir) {
             // Created concurrently, or blocked: only an existing directory
             // (through a symlink too) may proceed.
             if !fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false) {
-                return false;
+                return Err(fail(dir, &e));
             }
             continue;
         }
         let mode = if dir == path { 0o770 } else { 0o755 };
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).map_err(|e| fail(dir, &e))?;
     }
-    match fs::metadata(path) {
-        Ok(md) => {
-            if !md.is_dir() {
-                return false;
-            }
-            if missing.iter().any(|d| d == path) {
-                // Just created as the leaf with 0770 above; still exact.
-                true
-            } else {
-                // Pre-existing (or a parent of a created child, created
-                // 0755 as a parent and now the leaf): set exactly 0770.
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o770));
-                fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
-            }
-        }
-        Err(_) => false,
+    let md = fs::metadata(path).map_err(|e| fail(path, &e))?;
+    if !md.is_dir() {
+        return Err(format!("{}: Not a directory", path.display()));
     }
+    if !missing.iter().any(|d| d == path) {
+        // Pre-existing (or a parent of a created child, created 0755 as a
+        // parent and now the leaf): set exactly 0770.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o770)).map_err(|e| fail(path, &e))?;
+    }
+    Ok(())
 }
 
 // ---- expected base (nixdeploy_read_expected_base) --------------------------
@@ -432,8 +433,11 @@ pub fn run_queue(args: &[String]) -> i32 {
     // 3. Queue directories.
     let queue = PathBuf::from(&a.queue_dir);
     let gcroots = queue.join("gcroots");
-    if !ensure_dir_0770(&queue) || !ensure_dir_0770(&gcroots) {
-        return 1;
+    for dir in [&queue, &gcroots] {
+        if let Err(message) = ensure_dir_0770(dir) {
+            eprintln!("nixdeploy-build: {message}");
+            return 1;
+        }
     }
     // 4. Partial selectors.
     let (descriptor_hosts, descriptor_planes) = if is_partial() {
@@ -505,7 +509,14 @@ pub fn run_queue(args: &[String]) -> i32 {
             let _ = fs::remove_file(&tmp);
             return 1;
         }
-    } else if fs::rename(&tmp, &dest).is_err() {
+    } else if let Err(e) = fs::rename(&tmp, &dest) {
+        // Not byte-equal to mv's own message (declared, like the bad-200 line).
+        eprintln!(
+            "nixdeploy-build: {} -> {}: {}",
+            tmp.display(),
+            dest.display(),
+            os_message(&e)
+        );
         let _ = fs::remove_file(&tmp);
         return 1;
     }
@@ -531,15 +542,21 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_under_a_regular_file_is_an_error_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let leaf = blocker.join("queue");
+        let err = ensure_dir_0770(&leaf).unwrap_err();
+        assert!(err.contains("blocker"), "{err}");
+        let err = ensure_dir_0770(&blocker).unwrap_err();
+        assert!(err.ends_with("Not a directory"), "{err}");
+    }
+
+    #[test]
     fn temp_name_never_matches_request_glob() {
         let name = format!(".request.{}.tmp", 4242u32);
         assert!(!name.starts_with("request-"));
         assert!(name.starts_with('.'));
-    }
-
-    #[test]
-    fn mode_bits_of_a_dir() {
-        // `ensure_dir_0770` sets exactly 0o770 through Permissions.
-        assert_eq!(0o770 & 0o777, 0o770);
     }
 }

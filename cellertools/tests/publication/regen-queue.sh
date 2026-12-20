@@ -304,6 +304,14 @@ chmod 0755 "$PUBLISH_QUEUE_DIR"
 export STUB_CURL_BODY="$work/curl-404.json" STUB_CURL_CODE=404
 record existing-queue-mode run_q
 
+# 14. the queue dir cannot be created: a regular file holds its name
+# (install -m0770 -d exits 1 with its own message; root cannot get past it)
+fresh_scenario queue-is-file; main_targets
+printf 'not a directory\n' > "$PUBLISH_QUEUE_DIR"
+chmod 0644 "$PUBLISH_QUEUE_DIR"
+export STUB_CURL_BODY="$work/curl-404.json" STUB_CURL_CODE=404
+record queue-is-file run_q
+
 rm -rf -- "$work"
 trap - EXIT HUP INT TERM
 echo "regen-queue.sh: goldens written to $golden"
