@@ -1,0 +1,1 @@
+This golden is a record of the OLD shell only (regen-plan.sh). No Rust test reads it; the temp name of the Rust pin carries its own pid, so the scenario cannot be staged for the binary.

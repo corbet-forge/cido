@@ -367,6 +367,7 @@ EOF
     pin_cache_artifact pkg-a "$host_a"
   }
   run_case pin-temp-is-directory sc_pin_temp_is_directory
+  printf '%s\n' "This golden is a record of the OLD shell only (regen-plan.sh). No Rust test reads it; the temp name of the Rust pin carries its own pid, so the scenario cannot be staged for the binary." > "$golden/pin-temp-is-directory/OLD-SHELL-ONLY.txt"
 
   # --- apply-plan: a package line fails that way; the other lines still applied ---------------
   sc_plan_package_pin_fails() {
