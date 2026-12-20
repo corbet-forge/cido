@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod fleet;
 pub mod mirrorpush;
+pub mod publish;
 pub mod push;
 pub mod setfile;
 pub mod util;
@@ -11,11 +12,17 @@ pub mod util;
 const USAGE: &str = "usage: cellertools <command> [arguments]
 
 commands:
-  bootstrap     make a Celler server hold exactly the declared caches
-  push          celler push with retries
-  mirrorpush    push the closures of store paths given on stdin over a slow line, in two tiers
-  fleetsync     keep a cache complete for the signed deployment set (settings in the environment)
-  fleetmirror   push the closures of some hosts to a second cache (settings in the environment)";
+  bootstrap        make a Celler server hold exactly the declared caches
+  push             celler push with retries
+  mirrorpush       push the closures of store paths given on stdin over a slow line, in two tiers
+  fleetsync        keep a cache complete for the signed deployment set (settings in the environment)
+  fleetmirror      push the closures of some hosts to a second cache (settings in the environment)
+  record           describe one built bundle in the targets file (publication records)
+  foreign-hostname the runtime hostname of a foreign target (settings in the environment)
+  descriptor       write one immutable schema-v2 queue request and print its id
+  targets-hosts    the sorted host names of a targets file
+  targets-planes   the sorted unique plane names of a targets file
+  partial          exit 0 when a publication is partial (settings in the environment)";
 
 /// The whole program: `args` are the arguments after the program name; the result is the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
@@ -29,6 +36,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         "mirrorpush" => mirrorpush::run_mirrorpush(rest),
         "fleetsync" => fleet::run_fleetsync(),
         "fleetmirror" => fleet::run_fleetmirror(),
+        "record" => publish::run_record(rest),
+        "foreign-hostname" => publish::run_foreign_hostname(rest),
+        "descriptor" => publish::run_descriptor(rest),
+        "targets-hosts" => publish::run_targets_hosts(rest),
+        "targets-planes" => publish::run_targets_planes(rest),
+        "partial" => publish::run_partial(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             0

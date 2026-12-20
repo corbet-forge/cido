@@ -1,0 +1,81 @@
+{
+  "host-server": {
+    "planes": {
+      "nixos": {
+        "backend": "nixos",
+        "artifact": {
+          "target": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a",
+          "narHash": "sha256-root=",
+          "closureDigest": "sha256:feda168bddc3d05c0f78ffc138712e041df2e8030201bae23175b593d227d420",
+          "provenance": {
+            "source": {
+              "repository": "https://example.invalid/infra",
+              "revision": "0123456789abcdef0123456789abcdef01234567",
+              "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "builder": {
+              "id": "builder/x86_64-linux",
+              "nixVersion": "nix (Determinate Nix rolling) 2.35.1",
+              "storeVersion": "2.35.1"
+            }
+          },
+          "requirements": {
+            "system": "x86_64-linux",
+            "minimumStoreVersion": "2.18.0"
+          }
+        },
+        "boot": {
+          "mode": "managed",
+          "roles": {
+            "primary": {
+              "artifact": {
+                "target": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a",
+                "narHash": "sha256-root=",
+                "closureDigest": "sha256:feda168bddc3d05c0f78ffc138712e041df2e8030201bae23175b593d227d420",
+                "provenance": {
+                  "source": {
+                    "repository": "https://example.invalid/infra",
+                    "revision": "0123456789abcdef0123456789abcdef01234567",
+                    "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                  },
+                  "builder": {
+                    "id": "builder/x86_64-linux",
+                    "nixVersion": "nix (Determinate Nix rolling) 2.35.1",
+                    "storeVersion": "2.35.1"
+                  }
+                },
+                "requirements": {
+                  "system": "x86_64-linux",
+                  "minimumStoreVersion": "2.18.0"
+                }
+              }
+            },
+            "nixrescue": {
+              "artifact": {
+                "target": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a",
+                "narHash": "sha256-root=",
+                "closureDigest": "sha256:feda168bddc3d05c0f78ffc138712e041df2e8030201bae23175b593d227d420",
+                "provenance": {
+                  "source": {
+                    "repository": "https://example.invalid/infra",
+                    "revision": "0123456789abcdef0123456789abcdef01234567",
+                    "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                  },
+                  "builder": {
+                    "id": "builder/x86_64-linux",
+                    "nixVersion": "nix (Determinate Nix rolling) 2.35.1",
+                    "storeVersion": "2.35.1"
+                  }
+                },
+                "requirements": {
+                  "system": "x86_64-linux",
+                  "minimumStoreVersion": "2.18.0"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

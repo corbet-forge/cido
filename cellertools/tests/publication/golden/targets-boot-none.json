@@ -1,0 +1,33 @@
+{
+  "host-a": {
+    "planes": {
+      "system-manager": {
+        "backend": "system-manager",
+        "artifact": {
+          "target": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-a",
+          "narHash": "sha256-root=",
+          "closureDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "provenance": {
+            "source": {
+              "repository": "https://example.invalid/infra",
+              "revision": "0123456789abcdef0123456789abcdef01234567",
+              "lockDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            "builder": {
+              "id": "builder/x86_64-linux",
+              "nixVersion": "nix (Determinate Nix rolling) 2.35.1",
+              "storeVersion": "2.35.1"
+            }
+          },
+          "requirements": {
+            "system": "x86_64-linux",
+            "minimumStoreVersion": "2.18.0"
+          }
+        },
+        "boot": {
+          "mode": "none"
+        }
+      }
+    }
+  }
+}

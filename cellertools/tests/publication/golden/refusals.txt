@@ -1,0 +1,7 @@
+foreign-unknown exit=1 stderr=nixdeploy: no runtime hostname registered for foreign target 'unknown'
+descriptor-relative exit=1 stderr=
+boot-missing exit=1 stderr=nixdeploy: nixos artifact missing/nixos must declare boot authority
+boot-foreign exit=1 stderr=nixdeploy: home-manager cannot declare boot authority
+boot-unmanaged-rescue exit=1 stderr=nixdeploy: unmanaged boot artifact unmanaged/nixos cannot carry nixrescue
+descriptor-short-base exit=1 stderr=
+descriptor-bad-built-at exit=1 stderr=

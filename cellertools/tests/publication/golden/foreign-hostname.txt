@@ -1,0 +1,5 @@
+laptop exit=0 out=host-laptop
+desk exit=0 out=desk
+unknown exit=1 stderr=nixdeploy: no runtime hostname registered for foreign target 'unknown'
+legacy-laptop exit=0 out=
+legacy-registered exit=0 out=old-laptop

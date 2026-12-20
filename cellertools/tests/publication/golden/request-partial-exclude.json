@@ -1,0 +1,17 @@
+{
+  "builtAt": "2026-08-12T08:00:00Z",
+  "expectedBase": null,
+  "hosts": [
+    "host-a",
+    "host-b",
+    "host-server"
+  ],
+  "planes": [
+    "home-manager",
+    "nixos",
+    "system-manager"
+  ],
+  "requestId": "request-88e795add8a06ae412fa46a07a93272a25d7ee8c90a5ac0f47c7660e38d07891",
+  "schemaVersion": 2,
+  "targetsFile": "/nix/store/dddddddddddddddddddddddddddddddd-targets.json"
+}

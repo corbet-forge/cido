@@ -1,0 +1,9 @@
+{
+  "builtAt": "2026-08-12T08:00:00Z",
+  "expectedBase": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "hosts": [],
+  "planes": [],
+  "requestId": "request-20d084fb0502d2ef6483af106216e0a6f202757c92c73f67f076d785cf196de3",
+  "schemaVersion": 2,
+  "targetsFile": "/nix/store/dddddddddddddddddddddddddddddddd-targets.json"
+}
