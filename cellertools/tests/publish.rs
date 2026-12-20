@@ -76,12 +76,10 @@ exit "${STUB_NIX_RC:-0}"
         // The installable build lands the client at <out>/bin/celler.
         let out_bin = root.join("out/bin");
         fs::create_dir_all(&out_bin).unwrap();
-        fs::copy(bin.join("celler"), out_bin.join("celler")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(out_bin.join("celler"), fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        common::install_exec(
+            &out_bin.join("celler"),
+            &fs::read(bin.join("celler")).unwrap(),
+        );
         let lock = root.join("lock");
         fs::create_dir(&lock).unwrap();
         fs::write(lock.join("owner"), "lock-owner-1\n").unwrap();
@@ -386,12 +384,7 @@ fn seed_client_built() {
     // No celler on PATH: only the nix stub directory is prepended.
     let nix_only = f.dir.path().join("nix-only");
     fs::create_dir(&nix_only).unwrap();
-    fs::copy(f.bin.join("nix"), nix_only.join("nix")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(nix_only.join("nix"), fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::install_exec(&nix_only.join("nix"), &fs::read(f.bin.join("nix")).unwrap());
     let env = f.env(&[]);
     let refs: Vec<(&str, String)> = env.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let o = run(&arg_refs, &refs, Some(&nix_only), "");
@@ -436,12 +429,7 @@ fn seed_signal_killed_batch_exits_125() {
         "exit \"${STUB_CELLER_RC:-0}\"",
         "if [ -n \"${STUB_CELLER_SIGNAL:-}\" ]; then kill -\"$STUB_CELLER_SIGNAL\" $$; fi\nexit \"${STUB_CELLER_RC:-0}\"",
     );
-    fs::write(&celler, cbody).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&celler, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::install_exec(&celler, cbody.as_bytes());
     let args = seed_args(&f, &[]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_with(&f, &arg_refs, &[("STUB_CELLER_SIGNAL", "TERM".into())]);
@@ -496,12 +484,7 @@ fn seed_splits_the_path_list_into_two_calls() {
         needle,
         "if [ -n \"${STUB_ARCHIVE_FILE:-}\" ]; then cat \"$STUB_ARCHIVE_FILE\"; else printf '%s\\n' \"$STUB_ARCHIVE_JSON\"; fi",
     );
-    fs::write(&nix, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::install_exec(&nix, body.as_bytes());
     let args = seed_args(&f, &[]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_with(
@@ -712,12 +695,7 @@ fn seed_two_batches_first_fails_second_still_runs() {
         needle,
         "if [ -n \"${STUB_ARCHIVE_FILE:-}\" ]; then cat \"$STUB_ARCHIVE_FILE\"; else printf '%s\\n' \"$STUB_ARCHIVE_JSON\"; fi",
     );
-    fs::write(&nix, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&nix, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::install_exec(&nix, body.as_bytes());
     // The stub celler fails only its first call.
     let celler = f.bin.join("celler");
     let mut cbody = fs::read_to_string(&celler).unwrap();
@@ -727,12 +705,7 @@ fn seed_two_batches_first_fails_second_still_runs() {
         needle,
         "if [ -n \"${STUB_CELLER_FAIL_FIRST:-}\" ]; then\n  if [ -f \"$CALL_LOG.fail-first-done\" ]; then\n    :\n  else\n    : > \"$CALL_LOG.fail-first-done\"\n    exit \"$STUB_CELLER_FAIL_FIRST\"\n  fi\nfi\nexit \"${STUB_CELLER_RC:-0}\"",
     );
-    fs::write(&celler, cbody).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&celler, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    common::install_exec(&celler, cbody.as_bytes());
     let args = seed_args(&f, &[]);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_with(

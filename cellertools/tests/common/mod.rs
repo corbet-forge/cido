@@ -6,6 +6,24 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+/// Held while a test writes an executable and while it forks a child. Tests run as threads of one
+/// process: a child forked by one test while another test still has its stub open for writing
+/// inherits that descriptor until its exec, and the stub then cannot be run (`ETXTBSY`, which the
+/// binary reports as "command not found"). With this lock no fork overlaps an open stub.
+static EXEC_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn exec_lock() -> MutexGuard<'static, ()> {
+    EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Write `bytes` to `path` as an executable (mode 0755) under the exec lock.
+pub fn install_exec(path: &Path, bytes: &[u8]) {
+    let _guard = exec_lock();
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 pub struct Outcome {
     pub code: i32,
@@ -16,8 +34,7 @@ pub struct Outcome {
 /// A shell stub `dir/name` with the given body.
 pub fn stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    install_exec(&path, format!("#!/bin/sh\n{body}").as_bytes());
     path
 }
 
@@ -35,7 +52,10 @@ pub fn run(args: &[&str], env: &[(&str, String)], path_dir: Option<&Path>, stdin
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().unwrap();
+    let mut child = {
+        let _guard = exec_lock();
+        cmd.spawn().unwrap()
+    };
     let mut pipe = child.stdin.take().unwrap();
     let data = stdin.to_owned();
     let writer = std::thread::spawn(move || {

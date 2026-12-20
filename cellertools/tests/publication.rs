@@ -739,6 +739,7 @@ fn worker_accepts_every_golden_request() {
     ];
     for worker in workers.into_iter().flatten() {
         for name in names {
+            let _exec = common::exec_lock();
             let status = std::process::Command::new("python3")
                 .arg("-I")
                 .arg(&script)
@@ -773,6 +774,7 @@ fn worker_accepts_every_golden_request() {
             "",
         );
         assert_eq!(o.code, 0, "{}", o.err);
+        let _exec = common::exec_lock();
         let status = std::process::Command::new("python3")
             .arg("-I")
             .arg(&script)
