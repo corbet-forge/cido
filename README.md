@@ -65,3 +65,7 @@ The release build needs a Rust toolchain with the `x86_64-unknown-linux-musl` ta
 Change `commit` in `celler/upstream.toml` and `version` in `celler/pyproject.toml` together in one commit (the version
 rises by one step: a release number is used once), then dispatch the release. The build stops if the version in
 `celler/pyproject.toml` is not the version the release run asks for.
+
+## Licence
+
+LGPL-3.0-only WITH LGPL-3.0-linking-exception (see `LICENSE` and `LICENSES/`).
