@@ -7,7 +7,7 @@
 //! subcommand's default).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,9 +42,9 @@ impl PushConfig {
         let base = Path::new(&base);
         for attempt in 0..100u32 {
             let dir = base.join(format!("celler-config.{}-{}", std::process::id(), attempt));
-            match fs::create_dir(&dir) {
+            // Created 0700 in one step (as `mktemp -d` does): never open, not even for a moment, in a shared /tmp.
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {
-                    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
                     let celler_dir = dir.join("celler");
                     if fs::create_dir(&celler_dir).is_err() {
                         let _ = fs::remove_dir(&dir);
@@ -225,4 +225,22 @@ pub fn run_push_realized(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_private_config_directory_is_0700_from_its_creation() {
+        let config =
+            PushConfig::new("http://cache.invalid:8080", "/nonexistent/token").expect("config");
+        let mode = fs::metadata(config.dir())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o700, "mode {mode:o}");
+    }
 }

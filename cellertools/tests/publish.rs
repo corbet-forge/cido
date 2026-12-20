@@ -557,6 +557,29 @@ fn lease_owner_trailing_space_differs() {
 /// read as a file (unreadable for any user, root included).
 #[test]
 fn lease_unreadable_owner_reads_as_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let record = f.lock.join("owner");
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&record).is_ok() {
+        // running as root: the file stays readable, nothing to prove here
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    let args = push_realized_args(&f);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(o.code, 1);
+    assert_eq!(
+        o.err,
+        "fleet cache writer lease belongs to another process\n"
+    );
+}
+
+/// The old `[ -f owner ]`: an owner record that is a directory is "absent" (the second message).
+#[test]
+fn lease_owner_record_that_is_a_directory_is_absent() {
     let f = Fixture::new();
     fs::remove_file(f.lock.join("owner")).unwrap();
     fs::create_dir(f.lock.join("owner")).unwrap();
@@ -564,10 +587,7 @@ fn lease_unreadable_owner_reads_as_empty() {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let o = run_with(&f, &arg_refs, &[]);
     assert_eq!(o.code, 1);
-    assert_eq!(
-        o.err,
-        "fleet cache writer lease belongs to another process\n"
-    );
+    assert_eq!(o.err, "fleet cache writer lease owner record is absent\n");
 }
 
 /// Fix 3: a results line whose path contains `|` pushes the whole rest of

@@ -22,7 +22,8 @@ pub fn assert_owned(lock_dir: &Path, owner: Option<&str>) -> i32 {
         return 1;
     }
     let record = lock_dir.join("owner");
-    if !record.exists() {
+    // The old `[ -f "$asserted_lock/owner" ]`: a regular file (symlinks followed); a directory there is "absent".
+    if !record.is_file() {
         eprintln!("fleet cache writer lease owner record is absent");
         return 1;
     }
