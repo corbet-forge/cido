@@ -792,6 +792,58 @@ fn cache_option_is_required_and_well_formed() {
     );
 }
 
+/// Another server and cache name reach every place the option feeds (the
+/// config's server table, the push argument, the verification store), on
+/// both subcommands: nothing still carries the names the other tests use.
+#[test]
+fn another_cache_name_reaches_every_place() {
+    let f = Fixture::new();
+    let swap = |mut args: Vec<String>| {
+        let pos = args.iter().position(|a| a == "--cache").unwrap();
+        args[pos + 1] = "cache-b:other".into();
+        args
+    };
+
+    let args = swap(push_realized_args(&f));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert!(
+        calls.contains("--ignore-upstream-cache-filter cache-b:other "),
+        "push argument:\n{calls}"
+    );
+    assert!(
+        calls.contains(&format!("nix path-info --store {URL}/other ")),
+        "verification store:\n{calls}"
+    );
+    assert!(
+        !calls.contains("fleet") && !calls.contains("cache-a"),
+        "an old name is left:\n{calls}"
+    );
+    let cfg = fs::read_to_string(&f.config_copy).unwrap();
+    assert!(cfg.contains("[servers.cache-b]\n"), "config:\n{cfg}");
+    assert!(
+        !cfg.contains("cache-a") && !cfg.contains("fleet"),
+        "config:\n{cfg}"
+    );
+
+    fs::write(&f.log, "").unwrap();
+    let args = swap(seed_args(&f, &[]));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(&f, &arg_refs, &[]);
+    assert_eq!(o.code, 0, "{}", o.err);
+    let calls = fs::read_to_string(&f.log).unwrap();
+    assert!(
+        calls.contains("--ignore-upstream-cache-filter cache-b:other "),
+        "seed push argument:\n{calls}"
+    );
+    assert!(
+        !calls.contains("fleet") && !calls.contains("cache-a"),
+        "an old name is left in seed:\n{calls}"
+    );
+}
+
 /// After a failed push the private config directory is gone.
 #[test]
 fn temp_config_is_gone_after_a_push_failure() {
