@@ -29,7 +29,8 @@ commands:
   seed             archive the flake inputs of a commit into the fleet cache
   pin              pin a built artifact by name into the cache pin directory
   mirror-request   request the Frankfurt mirror for the realized closures of some hosts
-  apply-plan       apply a publication plan: record planes, pin packages";
+  apply-plan       apply a publication plan: record planes, pin packages
+  queue            write the queue request of a publication (--built-at TIME is for the recordings and tests only; without it the value is the UTC clock at that point, taken right before the stable base is read)";
 
 /// The whole program: `args` are the arguments after the program name; the result is the exit status.
 pub fn run_cli(args: &[String]) -> i32 {
@@ -44,6 +45,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         "pin" => publish::run_pin(rest),
         "mirror-request" => publish::run_mirror_request(rest),
         "apply-plan" => publish::run_apply_plan(rest),
+        "queue" => publish::run_queue(rest),
         "push" => push::run_push(rest),
         "mirrorpush" => mirrorpush::run_mirrorpush(rest),
         "fleetsync" => fleet::run_fleetsync(),

@@ -1,0 +1,31 @@
+exit=0
+--- stdout
+NIXDEPLOY_BASE_CAPTURED base=none
+NIXDEPLOY_PUBLICATION_QUEUED request=request-<ID> base=none targets=7
+--- stderr
+--- calls
+nix build --impure --expr builtins.path { path = builtins.getEnv "NIXDEPLOY_TARGETS_FILE"; name = "nixdeploy-targets.json"; recursive = false; } --out-link <WORK>/partial-host/run/result-targets
+nix-env: NIXDEPLOY_TARGETS_FILE=<WORK>/partial-host/targets.json
+curl -sS -o <WORK>/tmpdir/nixdeploy-stable.<PID>.json -w %{http_code} https://rollout.invalid/stable.json
+nix-store --add-root <WORK>/partial-host/queue/gcroots/request-<ID>-targets -r <WORK>/store/7539c43c32dc5babea0eb4991e93b606-nixdeploy-targets.json
+--- tree
+./gcroots mode=770 dir
+./gcroots/request-<ID>-targets mode=777 link=<WORK>/store/7539c43c32dc5babea0eb4991e93b606-nixdeploy-targets.json
+./request-<ID>.json mode=444
+--- file begin
+{
+  "builtAt": "2026-08-12T08:00:00Z",
+  "expectedBase": null,
+  "hosts": [
+    "host-a"
+  ],
+  "planes": [
+    "system-manager"
+  ],
+  "requestId": "request-<ID>",
+  "schemaVersion": 2,
+  "targetsFile": "<WORK>/store/7539c43c32dc5babea0eb4991e93b606-nixdeploy-targets.json"
+}
+--- file end
+--- queue-mode
+770

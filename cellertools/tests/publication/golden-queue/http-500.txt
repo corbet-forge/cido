@@ -1,0 +1,12 @@
+exit=1
+--- stdout
+--- stderr
+nixdeploy: stable channel returned HTTP 500 from https://rollout.invalid/stable.json
+--- calls
+nix build --impure --expr builtins.path { path = builtins.getEnv "NIXDEPLOY_TARGETS_FILE"; name = "nixdeploy-targets.json"; recursive = false; } --out-link <WORK>/http-500/run/result-targets
+nix-env: NIXDEPLOY_TARGETS_FILE=<WORK>/http-500/targets.json
+curl -sS -o <WORK>/tmpdir/nixdeploy-stable.<PID>.json -w %{http_code} https://rollout.invalid/stable.json
+--- tree
+./gcroots mode=770 dir
+--- queue-mode
+770
