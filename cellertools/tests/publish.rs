@@ -863,3 +863,25 @@ fn temp_config_is_gone_after_a_push_failure() {
         .collect();
     assert!(leftovers.is_empty(), "config left behind: {leftovers:?}");
 }
+
+/// Pipeline sweep: the old seed ran `nix flake archive --json | jq | sort -u > paths || exit 1` in a shell without pipefail, so
+/// a failing `nix` that printed nothing left an empty path list and the subshell ended with status 1 before any push (the
+/// check `[ -s paths ]`). The port ends the same way, with nothing pushed.
+#[test]
+fn seed_a_failing_flake_archive_without_output_exits_one_and_pushes_nothing() {
+    let f = Fixture::new();
+    let args = seed_args(&f, &[]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let o = run_with(
+        &f,
+        &arg_refs,
+        &[
+            ("STUB_ARCHIVE_JSON", String::new()),
+            ("STUB_NIX_RC", "1".into()),
+        ],
+    );
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert_eq!(o.out, "");
+    let calls = fs::read_to_string(&f.log).unwrap_or_default();
+    assert!(!calls.contains("celler push"), "{calls}");
+}

@@ -40,18 +40,18 @@ impl Case {
             "celler",
             "printf 'celler %s\\n' \"$*\" >> \"$CALLS\"\n",
         );
-        stub(&bin, "celler-mirror-push", "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\n");
+        stub(&bin, "celler-mirror-push", "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\n[ ! -e \"$FIX/push-fail\" ] || exit \"$(cat \"$FIX/push-fail\")\"\n");
         // nix-store -r P: fails for a path listed in $FIX/unrealizable; nix-store -qR P: P and the lines of $FIX/closure/<name of P>
         stub(
             &bin,
             "nix-store",
-            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) if [ -e \"$FIX/qr-fail\" ]; then printf '%s\\n' \"$2\"; exit \"$(cat \"$FIX/qr-fail\")\"; fi; printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
         );
         // nix path-info -r --store URL P: everything the cache serves ($FIX/have)
         stub(
             &bin,
             "nix",
-            "printf 'nix %s\\n' \"$*\" >> \"$CALLS\"\ncat \"$FIX/have\"\n",
+            "printf 'nix %s\\n' \"$*\" >> \"$CALLS\"\nif [ -e \"$FIX/pathinfo-fail\" ]; then head -n 1 \"$FIX/have\"; exit 1; fi\ncat \"$FIX/have\"\n",
         );
         let mut c = Case { root, n: 0 };
         c.fixture();
@@ -455,4 +455,97 @@ fn mirror_production_path_the_binarys_own_mirrorpush_pushes_the_closure_with_hom
         "celler-mirror-push: 1 roots, closure of 2 paths: 2 small",
     );
     has(&r.o.out, "celler-fleet-mirror: all mirrored roots complete");
+}
+
+// ── pipeline sweep ──
+//
+// The shell jobs ran under `set -euo pipefail` (writeShellApplication): in `a | b` a failing left side ended the unit with
+// its status although `b` succeeded. Each test fails only the left side of one pipe.
+
+/// `find promotions | LC_ALL=C sort -r > journal`: a journal that cannot be listed ends the unit with status 1 and pushes nothing.
+#[test]
+fn sync_a_promotion_journal_that_cannot_be_listed_fails_and_pushes_nothing() {
+    let mut c = Case::new();
+    fs::remove_dir_all(c.fix().join("origin/promotions")).unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1, "{}", r.o.err);
+    assert_eq!(r.o.out, "");
+    has(&r.o.err, "find:");
+    hasnt(&r.calls, "celler push");
+    assert_eq!(c.state("last-id"), "");
+}
+
+/// `nix-store -qR root | sort > want`: the closure listing fails, `sort` succeeds on the partial output; the status is the one of
+/// nix-store, and the run never reports "all roots complete".
+#[test]
+fn sync_a_failing_closure_listing_fails_with_its_status() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("qr-fail"), "3\n").unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 3, "{}", r.o.err);
+    hasnt(&r.o.out, "all roots complete");
+}
+
+/// `nix path-info ... | sort > have || true`: a failing `nix` is tolerated by the shell (`|| true`): what it printed counts, the
+/// rest is missing, and the run fails for that.
+#[test]
+fn sync_a_failing_path_info_leaves_the_rest_missing_and_fails() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("pathinfo-fail"), "").unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1, "{}", r.o.err);
+    has(
+        &r.o.err,
+        "paths of /nix/store/1-h1 are missing from the cache",
+    );
+    hasnt(&r.o.out, "all roots complete");
+}
+
+/// `nix-store -qR root | sort > mirror-want` in the mirror job.
+#[test]
+fn mirror_a_failing_closure_listing_fails_with_its_status() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("qr-fail"), "3\n").unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 3, "{}", r.o.err);
+    hasnt(&r.o.out, "all mirrored roots complete");
+}
+
+/// `nix path-info ... | sort > mirror-have || true` in the mirror job.
+#[test]
+fn mirror_a_failing_path_info_leaves_the_rest_missing_and_fails() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("pathinfo-fail"), "").unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 1, "{}", r.o.err);
+    has(
+        &r.o.err,
+        "paths of /nix/store/1-h1 are missing from the mirror",
+    );
+    hasnt(&r.o.out, "all mirrored roots complete");
+}
+
+/// `printf roots | sort -u | celler-mirror-push fra:fleet`: the pusher is the last stage; its status ends the unit, nothing is
+/// recorded as pushed (the next run pushes again) and no success line is printed.
+#[test]
+fn mirror_a_failing_pusher_fails_with_its_status_and_records_nothing() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("push-fail"), "5\n").unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 5, "{}", r.o.err);
+    hasnt(&r.o.out, "pushed");
+    hasnt(&r.o.out, "all mirrored roots complete");
+    assert_eq!(c.state("mirror-last-id"), "");
+}
+
+/// `mapfile -t roots < <(set_targets ...)`: a process substitution is outside pipefail, so a stable set that cannot be read
+/// showed as an empty list and ended the unit with status 1 and the "names no artifact" line.
+#[test]
+fn mirror_a_stable_set_that_cannot_be_read_is_an_empty_list_and_fails() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("origin/channels/stable.json"), "not json\n").unwrap();
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 1, "{}", r.o.err);
+    has(&r.o.err, "the stable set names no artifact for");
+    hasnt(&r.calls, "celler-mirror-push");
 }

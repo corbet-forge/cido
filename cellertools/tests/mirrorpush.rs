@@ -51,7 +51,7 @@ impl Fixture {
         stub(
             f.dir.path(),
             "nix-store",
-            "if [ \"$1\" = -qR ]; then\n  shift\n  for r in \"$@\"; do printf '%s\\n' \"$r\"; done\n  grep -v -F -e \"$FAKE_ROOT_1\" -e \"$FAKE_ROOT_2\" \"$FAKE_SIZES\" | cut -d' ' -f1\n  exit 0\nfi\n[ \"$1 $2\" = \"-q --size\" ] || exit 64\nshift 2\nfor p in \"$@\"; do grep -F \"$p \" \"$FAKE_SIZES\" | cut -d' ' -f2; done\n",
+            "if [ \"$1\" = -qR ]; then\n  shift\n  [ -z \"${FAKE_QR_FAIL:-}\" ] || { printf '%s\\n' \"$1\"; exit \"$FAKE_QR_FAIL\"; }\n  for r in \"$@\"; do printf '%s\\n' \"$r\"; done\n  grep -v -F -e \"$FAKE_ROOT_1\" -e \"$FAKE_ROOT_2\" \"$FAKE_SIZES\" | cut -d' ' -f1\n  exit 0\nfi\n[ \"$1 $2\" = \"-q --size\" ] || exit 64\nshift 2\n[ -z \"${FAKE_SIZE_FAIL:-}\" ] || exit \"$FAKE_SIZE_FAIL\"\nfor p in \"$@\"; do grep -F \"$p \" \"$FAKE_SIZES\" | cut -d' ' -f2; done\n",
         );
         // celler push [-j N] --no-closure --ignore-upstream-cache-filter [--stdin] CACHE [PATHS...]; behaviour from the environment
         stub(
@@ -210,4 +210,25 @@ fn no_target_is_the_status_of_a_shell_expansion_error() {
     assert!(o
         .err
         .contains("usage: celler-mirror-push SERVER:CACHE < roots"));
+}
+
+// Pipeline sweep: the script ran under `set -euo pipefail`, so `nix-store -qR roots | sort -u > closure` ended it with the
+// status of nix-store when only the left side failed (sort succeeded on the partial output).
+#[test]
+fn a_failing_closure_listing_ends_the_run_with_its_status_and_pushes_nothing() {
+    let f = Fixture::new();
+    let o = f.run(&with(&[("FAKE_QR_FAIL", "3")]), &f.roots());
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert_eq!(o.out, "", "no header, no summary line");
+    assert_eq!(f.log(), "", "nothing is pushed");
+}
+
+// The size listing (`xargs ... nix-store -q --size < closure`) ended the old script the same way, with xargs' status 123.
+#[test]
+fn a_failing_size_listing_ends_the_run_with_the_xargs_status_and_pushes_nothing() {
+    let f = Fixture::new();
+    let o = f.run(&with(&[("FAKE_SIZE_FAIL", "4")]), &f.roots());
+    assert_eq!(o.code, 123, "{}", o.err);
+    assert_eq!(o.out, "");
+    assert_eq!(f.log(), "");
 }
