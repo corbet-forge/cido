@@ -46,7 +46,10 @@ fn store_root() -> String {
     }
 }
 
-/// The `sha256:<64 hex>` shape of the old `case` arm (`sha256:[0-9a-f][0-9a-f]*`, length 71).
+/// The `sha256:<64 hex>` shape, length 71. Deliberately stricter than the old `case` arm
+/// (`sha256:[0-9a-f][0-9a-f]*` plus the length test), whose glob `*` lets anything follow the first
+/// hex digit: the old writer accepted `sha256:ab` + 62 non-hex characters, which the worker then
+/// refused (`nixdeploy-publisher.py:175`). Here every one of the 64 characters must be lowercase hex.
 fn is_sha256_id(value: &str) -> bool {
     value.len() == 71
         && value.starts_with("sha256:")

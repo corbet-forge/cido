@@ -788,3 +788,74 @@ fn worker_accepts_every_golden_request() {
         );
     }
 }
+
+// An empty --boot-mode, --rescue-target or --rescue-artifact-json is the flag absent, as the old
+// positional functions read it (`boot_mode="${7:-}"`, `[ -n "$rescue_target" ]`): a caller that forwards
+// the old positional values gets the same file as without the flag.
+#[test]
+fn empty_optional_flags_are_absent() {
+    let base: &[&str] = &[
+        "--host",
+        "host-b",
+        "--plane",
+        "home-manager",
+        "--backend",
+        "home-manager",
+        "--identity",
+        "user-a",
+    ];
+    for flag in ["--boot-mode", "--rescue-target", "--rescue-artifact-json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut extra = base.to_vec();
+        extra.extend_from_slice(&[flag, ""]);
+        let (o, targets) = record_fresh(dir.path(), &extra);
+        assert_eq!(o.code, 0, "{flag} \"\": {}", o.err);
+        assert_eq!(
+            fs::read_to_string(&targets).unwrap(),
+            read_golden("targets-identity.json"),
+            "{flag} \"\""
+        );
+    }
+}
+
+// jq's `.[$host].planes[$plane] = ...` creates a missing or null host and planes, and fails on any other
+// value there; the old function then returns 1 and the file is left as it was.
+#[test]
+fn a_host_or_planes_that_is_not_an_object_is_refused() {
+    for (before, ok) in [
+        ("{\"host-a\": null}\n", true),
+        ("{\"host-a\": {\"planes\": null}}\n", true),
+        ("{\"host-a\": \"text\"}\n", false),
+        ("{\"host-a\": [1]}\n", false),
+        ("{\"host-a\": {\"planes\": 3}}\n", false),
+        ("{\"host-a\": {\"planes\": [\"x\"]}}\n", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = dir.path().join("targets.json");
+        fs::write(&targets, before).unwrap();
+        let args = [
+            "record",
+            "--targets-file",
+            targets.to_str().unwrap(),
+            "--artifact-json",
+            artifact_json(),
+            "--host",
+            "host-a",
+            "--plane",
+            "system-manager",
+            "--backend",
+            "system-manager",
+        ];
+        let o = run(&args, &fact_env(), None, "");
+        if ok {
+            assert_eq!(o.code, 0, "{before}: {}", o.err);
+        } else {
+            assert_eq!(o.code, 1, "{before}");
+            assert_eq!(
+                fs::read_to_string(&targets).unwrap(),
+                before,
+                "{before}: file unchanged"
+            );
+        }
+    }
+}

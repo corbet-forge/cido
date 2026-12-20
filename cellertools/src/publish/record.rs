@@ -370,13 +370,19 @@ fn record(args: &Args) -> Result<(), i32> {
         return Err(1);
     }
     // .[host].planes[plane] = leaf, creating the intermediate objects as jq does.
-    let host_obj = match root.get(&args.host) {
+    // jq creates a missing (or null) host and planes, and fails (the old function returns 1) on any
+    // other non-object value at either place.
+    let mut host_obj = match root.get(&args.host) {
+        None | Some(Json::Null) => {
+            Json::Object(vec![("planes".to_owned(), Json::Object(Vec::new()))])
+        }
         Some(existing) if existing.as_object().is_some() => existing.clone(),
-        _ => Json::Object(vec![("planes".to_owned(), Json::Object(Vec::new()))]),
+        Some(_) => return Err(1),
     };
-    let mut host_obj = host_obj;
-    if host_obj.get("planes").and_then(Json::as_object).is_none() {
-        host_obj.set("planes", Json::Object(Vec::new()));
+    match host_obj.get("planes") {
+        None | Some(Json::Null) => host_obj.set("planes", Json::Object(Vec::new())),
+        Some(existing) if existing.as_object().is_some() => {}
+        Some(_) => return Err(1),
     }
     let mut planes = host_obj
         .get("planes")
