@@ -1,11 +1,11 @@
 [package]
 name = "cellertools"
-version = "0.1.0"
+version = "0.2.0"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 edition = "2021"
 rust-version = "1.85"
 publish = false
-description = "Operational tools around a Celler Nix binary cache: bootstrap of the declared caches, push with retry, a two-tier push over a slow line, and the sync and mirror jobs of a fleet"
+description = "Operational tools around a Celler Nix binary cache: the cache operations bootstrap, push, mirrorpush, fleetsync and fleetmirror, and the fleet publication helpers record, foreign-hostname, descriptor, targets-hosts, targets-planes, partial, push-realized, seed, pin, mirror-request, apply-plan and queue"
 
 [[bin]]
 name = "cellertools"

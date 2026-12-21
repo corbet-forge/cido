@@ -1,7 +1,7 @@
 //! Operational tools around a Celler Nix binary cache, one binary with subcommands:
 //! `bootstrap`, `push`, `push-realized`, `seed`, `mirrorpush`, `fleetsync`,
 //! `fleetmirror`, `record`, `foreign-hostname`, `descriptor`, `targets-hosts`,
-//! `targets-planes`, `partial`, `pin`, `mirror-request` and `apply-plan`.
+//! `targets-planes`, `partial`, `pin`, `mirror-request`, `apply-plan` and `queue`.
 
 pub mod bootstrap;
 pub mod fleet;

@@ -9,13 +9,14 @@ keeps them. This letter holds the packages below.
 
 | Package | Kind | What |
 |---|---|---|
-| [`cellertools`](cellertools/) | program | `cellertools`, one binary with the operational tools around a Celler cache: `bootstrap`, `push`, `mirrorpush`, `fleetsync`, `fleetmirror` (see below) |
+| [`cellertools`](cellertools/) | program | `cellertools`, one binary with the operational tools around a Celler cache: the cache operations `bootstrap`, `push`, `mirrorpush`, `fleetsync`, `fleetmirror` and the fleet publication subcommands `record`, `foreign-hostname`, `descriptor`, `targets-hosts`, `targets-planes`, `partial`, `push-realized`, `seed`, `pin`, `mirror-request`, `apply-plan`, `queue` (see below) |
 | [`celler/`](celler/) | third-party release | [Celler](https://github.com/celler-cache/celler) (Apache-2.0), the Nix binary cache server and client, compiled unpatched from one pinned upstream commit and released as two static programs |
 
 ## cellertools: operating a Celler cache
 
-One binary, five subcommands. Every setting is a flag or an environment variable; nothing names a machine, a cache or a
-publisher of ours. The tools call `celler`, `nix-store`, `nix` and `curl` from `PATH`, as the shell scripts they replace did.
+One binary, 17 subcommands: five cache-operation subcommands and 12 fleet-publication subcommands. Every setting is a
+flag or an environment variable; nothing names a machine, a cache or a publisher of ours. The tools call `celler`,
+`nix-store`, `nix` and `curl` from `PATH`, as the shell scripts they replace did.
 
 | Command | What it does |
 |---|---|
@@ -24,6 +25,23 @@ publisher of ours. The tools call `celler`, `nix-store`, `nix` and `curl` from `
 | `cellertools mirrorpush SERVER:CACHE < roots` | Pushes the closures of the store paths on stdin over a slow, lossy line in two tiers: small paths (up to `MIRROR_SMALL_MAX_MIB`, 64) in one batch with up to `MIRROR_SMALL_ATTEMPTS` (3) attempts of `MIRROR_SMALL_TIMEOUT` (3600 s); the others one `celler push` each, smallest first, `MIRROR_BIG_JOBS` (2) at once, `MIRROR_BIG_ATTEMPTS` (2) attempts of `MIRROR_BIG_TIMEOUT` (7200 s) each. `CELLER` and `NIX_STORE` name the programs. Exit: 0 all landed, 1 something did not, 2 no roots. |
 | `cellertools fleetsync` | Realizes and pushes the retained roots of a signed deployment set (the stable set's targets, the sets promoted before it up to `RETAIN_SETS`, the pins) when they changed or once a day, then fails unless the cache serves every path of every closure. Environment: `STATE`, `CELLER_URL`, `CELLER_NAME`, `CACHE`, `ORIGIN` (the publisher's origin: `channels/stable.json`, `promotions/`, `releases/`), `PINS`, `RETAIN_SETS`, `CREDENTIALS_DIRECTORY` (holds `push-token`). |
 | `cellertools fleetmirror` | Pushes the stable set's targets for `MIRROR_HOSTS` (a JSON array) and the last publication's request (`SPOOL/request`) to a second cache, then fails unless that cache serves every path of their closures. Environment: `STATE`, `MIRROR_URL`, `MIRROR_NAME`, `MIRROR_HOSTS`, `CACHE`, `ORIGIN`, `SPOOL`, `CREDENTIALS_DIRECTORY`; `CELLERTOOLS_MIRROR_PUSH` names another program for the push (default: this binary's `mirrorpush`). |
+
+### Publication subcommands
+
+| Command | What it does |
+|---|---|
+| `cellertools record --targets-file FILE --host H --plane P --backend B [--identity I] [--boot-mode managed\|none] (--target STOREPATH \| --artifact-json JSON) [--rescue-target STOREPATH \| --rescue-artifact-json JSON]` | Describes one built bundle in the targets file (publication records). |
+| `cellertools foreign-hostname [--legacy] SELECTOR` | Prints the runtime hostname of a foreign target (settings in the environment). |
+| `cellertools descriptor --output FILE --targets STOREPATH --expected-base none\|sha256:<64hex> --built-at YYYY-MM-DDTHH:MM:SSZ [--hosts "a b"] [--planes "x y"]` | Writes one immutable schema-v2 queue request and prints its id. |
+| `cellertools targets-hosts FILE` | Prints the sorted host names of a targets file. |
+| `cellertools targets-planes FILE` | Prints the sorted unique plane names of a targets file. |
+| `cellertools partial` | Exits 0 when a publication is partial (settings in the environment). |
+| `cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]` | Pushes the realized closures of a results file into the fleet cache and verifies them. |
+| `cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH \| --client-installable INSTALLABLE]` | Archives the flake inputs of a commit into the fleet cache. |
+| `cellertools pin --name NAME --target PATH --lock-owner VALUE` | Pins a built artifact by name into the cache pin directory. |
+| `cellertools mirror-request --results FILE --spool DIR --revision HEX --lock-owner VALUE [--] [HOST...]` | Requests the mirror for the realized closures of some hosts. |
+| `cellertools apply-plan --plan FILE --results FILE --targets FILE --lock-owner VALUE` | Applies a publication plan: records planes and pins packages. |
+| `cellertools queue --targets FILE --out-link PATH --queue-dir DIR --stable-url URL --lock-owner VALUE --selected N [--built-at TIME]` | Writes the queue request of a publication. |
 
 Exit statuses follow the shell scripts these replace: 127 for a missing required setting, the status of the failing program
 when `celler`, `nix-store` or `curl` fails, 2 for usage.
@@ -34,7 +52,7 @@ cargo test -p cellertools
 
 One difference from the shell scripts: the retained lists and the ids derived from them are sorted bytewise (the C locale), where the scripts used the locale of the unit.
 
-A release is the product `cellertools` (`[release.cellertools]` in `.ci/ccid.toml`): dispatch the workflow `release-cellertools` on `main`. It builds one static x86_64 Linux program (musl) from the commit, `cellertools-v<version>-x86_64-unknown-linux-musl`, beside `SHA256SUMS`, in the release tagged `cellertools-v<version>`; the version is the one in `cellertools/Cargo.toml`.
+A release is the product `cellertools` (`program = "cellertools"` in `.ci/release.toml`): dispatch the workflow `release-cellertools` on `main`. It builds one static x86_64 Linux program (musl) from the commit, `cellertools-v<version>-x86_64-unknown-linux-musl`, beside `SHA256SUMS`, in the release tagged `cellertools-v<version>`; the version is the one in `cellertools/Cargo.toml`.
 
 The tests run the real binary against stub programs and a fake server; none of them touches a real cache.
 
@@ -52,7 +70,7 @@ and checksum.
 
 ### How a release is cut
 
-A release is the product `celler` (`[release.celler]` in `.ci/ccid.toml`). Dispatch the workflow `release-celler` on
+A release is the product `celler` (`program = "celler"` in `.ci/release.toml`). Dispatch the workflow `release-celler` on
 `main`. It builds two static x86_64 Linux programs (musl, linked by the toolchain's own `rust-lld`), `cellerd` (the
 server) and `celler` (the client), checks that each is static, holds no build path and starts, and publishes them as
 `cellerd-v<version>-x86_64-unknown-linux-musl` and `celler-v<version>-x86_64-unknown-linux-musl` beside `SHA256SUMS`,

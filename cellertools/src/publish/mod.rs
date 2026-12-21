@@ -1,8 +1,10 @@
 //! The publication of built bundles (`CIDO-PUBLICATION-CUT.md` sections 3.1 and 3.2): the records
 //! (the targets file and the queue request, a rewrite of the shell helpers of
 //! `nixdeploy-publication.sh`), the cache-writer lease, the push of realized closures into the fleet
-//! Celler cache, and the seeding of a commit's flake inputs into that cache. The reading of the signed
-//! pointer and the queue write are a later slice.
+//! Celler cache, and the seeding of a commit's flake inputs into that cache. The implemented
+//! publication subcommands are `record`, `foreign-hostname`, `descriptor`, `targets-hosts`,
+//! `targets-planes`, `partial`, `push-realized`, `seed`, `pin`, `mirror-request`, `apply-plan`
+//! and `queue`.
 
 pub mod descriptor;
 pub mod hostname;
