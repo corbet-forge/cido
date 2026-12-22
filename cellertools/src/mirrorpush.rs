@@ -101,10 +101,15 @@ fn mirrorpush(args: &[String]) -> Res<()> {
             return Err(Fail(EXPANSION_ERROR));
         }
     };
+    if args.len() > 1 || target.starts_with('-') {
+        eprintln!("{PROG}: usage: celler-mirror-push SERVER:CACHE < roots");
+        return Err(Fail(2));
+    }
     let s = settings()?;
 
     let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    if let Err(error) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("{PROG}: cannot read the roots: {error}");
         return Err(Fail(1));
     }
     let roots = mapfile_lines(&input);

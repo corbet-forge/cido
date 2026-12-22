@@ -13,7 +13,7 @@
 use std::process::Command;
 
 use crate::publish::realized::{parse_cache, take_batch, ConfigFailure, PushConfig};
-use crate::util::{capture, run_timeout_signal};
+use crate::util::{capture, options, run_timeout_signal};
 
 /// The `xargs` command-line budget: a push call's argv (the `timeout 1800`
 /// words — the old run invokes the client through `timeout` — the client
@@ -21,12 +21,6 @@ use crate::util::{capture, run_timeout_signal};
 /// 128 KiB, and the list is then split into further calls, in order.
 const ARG_LIMIT: usize = 128 * 1024;
 const TIMEOUT_WORDS: usize = "timeout".len() + 1 + "1800".len() + 1;
-
-fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].as_str())
-}
 
 fn which(name: &str) -> Option<String> {
     let path = std::env::var("PATH").ok()?;
@@ -137,20 +131,29 @@ fn collect_paths(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+const USAGE: &str = "usage: cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH | --client-installable INSTALLABLE]";
+
 pub fn run_seed(args: &[String]) -> i32 {
-    let flake = option(args, "--flake");
-    let url = option(args, "--url");
-    let token_file = option(args, "--token-file");
-    let client = option(args, "--client");
-    let installable = option(args, "--client-installable");
-    let cache = option(args, "--cache");
-    let (Some(flake), Some(url), Some(token_file), Some(cache)) = (flake, url, token_file, cache)
+    let Some([Some(flake), Some(url), Some(token_file), Some(cache), client, installable]) =
+        options(
+            args,
+            [
+                "--flake",
+                "--url",
+                "--token-file",
+                "--cache",
+                "--client",
+                "--client-installable",
+            ],
+        )
     else {
-        eprintln!("usage: cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH | --client-installable INSTALLABLE]");
+        eprintln!("{USAGE}");
         return 2;
     };
+    let (flake, url, token_file) = (flake.as_str(), url.as_str(), token_file.as_str());
+    let (cache, client, installable) = (cache.as_str(), client.as_deref(), installable.as_deref());
     let Some((server, _cache_name)) = parse_cache(cache) else {
-        eprintln!("usage: cellertools seed --flake REF --url URL --cache SERVER:CACHE --token-file PATH [--client PATH | --client-installable INSTALLABLE]");
+        eprintln!("{USAGE}");
         return 2;
     };
 

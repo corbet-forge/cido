@@ -19,7 +19,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use crate::publish::json::{parse, Json};
-use crate::util::{env_nonempty, sha256_hex};
+use crate::util::{env_nonempty, os_message, sha256_hex};
 
 const DESCRIPTOR_USAGE: &str = "usage: cellertools descriptor --output FILE --targets STOREPATH --expected-base none|sha256:<64hex> --built-at YYYY-MM-DDTHH:MM:SSZ [--hosts \"a b\"] [--planes \"x y\"]";
 const HOSTS_USAGE: &str = "usage: cellertools targets-hosts FILE";
@@ -263,11 +263,17 @@ pub(crate) fn descriptor_text(
 }
 
 pub(crate) fn read_targets(path: &str) -> Result<Json, i32> {
-    let text = fs::read_to_string(path).map_err(|_| 1)?;
-    let value = parse(&text).map_err(|_| 1)?;
-    if value.as_object().is_none() {
-        return Err(1);
-    }
+    let text = fs::read_to_string(path).map_err(|error| {
+        eprintln!("nixdeploy: {path}: {}", os_message(&error));
+        1
+    })?;
+    let value = parse(&text)
+        .ok()
+        .filter(|v| v.as_object().is_some())
+        .ok_or_else(|| {
+            eprintln!("nixdeploy: {path}: not a JSON object");
+            1
+        })?;
     Ok(value)
 }
 

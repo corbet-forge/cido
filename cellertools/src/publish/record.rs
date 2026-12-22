@@ -17,7 +17,7 @@ use std::fs;
 use std::process::Command;
 
 use crate::publish::json::{parse, Json};
-use crate::util::{capture, sha256_hex};
+use crate::util::{capture, os_message, sha256_hex};
 
 const USAGE: &str = "usage: cellertools record --targets-file FILE --host H --plane P --backend B [--identity I] [--boot-mode managed|none] (--target STOREPATH | --artifact-json JSON) [--rescue-target STOREPATH | --rescue-artifact-json JSON]";
 
@@ -391,11 +391,17 @@ pub(crate) fn record(args: &Args) -> Result<(), i32> {
         leaf_pairs.push(("boot".to_owned(), boot));
     }
     let leaf = Json::Object(leaf_pairs);
-    let text = fs::read_to_string(&args.targets_file).map_err(|_| 1)?;
-    let mut root = parse(&text).map_err(|_| 1)?;
-    if root.as_object().is_none() {
-        return Err(1);
-    }
+    let text = fs::read_to_string(&args.targets_file).map_err(|error| {
+        eprintln!("nixdeploy: {}: {}", args.targets_file, os_message(&error));
+        1
+    })?;
+    let mut root = parse(&text)
+        .ok()
+        .filter(|v| v.as_object().is_some())
+        .ok_or_else(|| {
+            eprintln!("nixdeploy: {}: not a JSON object", args.targets_file);
+            1
+        })?;
     // .[host].planes[plane] = leaf, creating the intermediate objects as jq does.
     // jq creates a missing (or null) host and planes, and fails (the old function returns 1) on any
     // other non-object value at either place.

@@ -10,7 +10,7 @@
 //! Differences from the old shell (fixed, not to be changed back):
 //! (a) `--results` naming a directory: the shell's `[ -s dir ]` is true and its read loop gets nothing, so it ends SKIPPED with exit 0; this code exits 2 with "no realization results to mirror".
 //! (b) the shell matched hosts as words of `" $* "`, so a host argument containing a space also matched its parts; this code needs an exact match.
-//! (c) a host argument starting with `--` before `--` is a usage error here; the shell took it as a host.
+//! (c) a host argument starting with `-` before `--` is a usage error here; the shell took it as a host.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -59,7 +59,7 @@ fn parse_args(args: &[String]) -> Result<Args, i32> {
         };
         let slot = match flag {
             "--results" | "--spool" | "--revision" | "--lock-owner" => flag,
-            _ if flag.starts_with("--") => {
+            _ if flag.starts_with('-') => {
                 eprintln!("{USAGE}");
                 return Err(2);
             }

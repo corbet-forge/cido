@@ -549,3 +549,42 @@ fn mirror_a_stable_set_that_cannot_be_read_is_an_empty_list_and_fails() {
     has(&r.o.err, "the stable set names no artifact for");
     hasnt(&r.calls, "celler-mirror-push");
 }
+
+#[test]
+fn a_pin_release_request_or_token_that_cannot_be_read_ends_the_run() {
+    // (what stands where the file is expected, the command that reads it)
+    for (name, command) in [
+        ("pins/c", "fleetsync"),
+        ("pins", "fleetsync"),
+        ("origin/releases/bbb.json", "fleetsync"),
+        ("cred/push-token", "fleetsync"),
+        ("spool/request", "fleetmirror"),
+    ] {
+        let mut c = Case::new();
+        let path = c.fix().join(name);
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+        match name {
+            // a directory is no directory listing / a regular file is no directory
+            "pins" => fs::write(&path, "x").unwrap(),
+            // a link to itself: there, and unreadable even for root
+            _ => std::os::unix::fs::symlink(&path, &path).unwrap(),
+        }
+        let r = c.run(command, &[]);
+        assert_eq!(r.o.code, 1, "{name}: {}", r.o.err);
+        assert!(
+            r.o.err.contains(&path.to_string_lossy().into_owned()),
+            "{name}: {}",
+            r.o.err
+        );
+        assert!(!r.calls.contains("celler push "), "{name}: {}", r.calls);
+        assert!(
+            !r.calls.contains("celler-mirror-push "),
+            "{name}: {}",
+            r.calls
+        );
+    }
+}

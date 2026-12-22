@@ -45,6 +45,8 @@ flag or an environment variable; nothing names a machine, a cache or a publisher
 
 Exit statuses follow the shell scripts these replace: 127 for a missing required setting, the status of the failing program
 when `celler`, `nix-store` or `curl` fails, 2 for usage.
+A command refuses an argument it does not know (`push` hands its arguments to `celler`), and a file that is there
+but cannot be read ends the run with exit 1 and its name; it is never taken for an empty one.
 
 ```sh
 cargo test -p cellertools

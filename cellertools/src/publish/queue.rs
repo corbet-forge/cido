@@ -247,6 +247,7 @@ fn is_regular_file(p: &Path) -> bool {
 fn rooted_targets(targets_file: &str, out_link: &str) -> Option<String> {
     let link_path = Path::new(out_link);
     if !is_regular_file(Path::new(targets_file)) {
+        eprintln!("nixdeploy-build: {targets_file}: not a file");
         return None;
     }
     if lexists(link_path) {

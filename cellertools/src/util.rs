@@ -19,6 +19,23 @@ pub type Res<T> = Result<T, Fail>;
 /// Status of bash 5.3 for a missing required variable (`${X:?}`), an unset one under `set -u` and a bad `${1:?}`.
 pub const EXPANSION_ERROR: i32 = 127;
 
+/// The values of the options `names`, each given as `--name value` or `--name=value` (the last one counts), in the order of
+/// `names`. `None` for anything else on the command line, or an option without its value: a command that acts must not
+/// ignore an argument it does not know.
+pub fn options<const N: usize>(args: &[String], names: [&str; N]) -> Option<[Option<String>; N]> {
+    let mut values: [Option<String>; N] = std::array::from_fn(|_| None);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        let slot = names.iter().position(|name| *name == flag)?;
+        values[slot] = Some(inline.or_else(|| it.next().cloned())?);
+    }
+    Some(values)
+}
+
 /// `${NAME:-}`: the value, or `None` when unset or empty.
 pub fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())

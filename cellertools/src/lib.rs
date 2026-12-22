@@ -48,8 +48,12 @@ pub fn run_cli(args: &[String]) -> i32 {
         "queue" => publish::run_queue(rest),
         "push" => push::run_push(rest),
         "mirrorpush" => mirrorpush::run_mirrorpush(rest),
-        "fleetsync" => fleet::run_fleetsync(),
-        "fleetmirror" => fleet::run_fleetmirror(),
+        "fleetsync" if rest.is_empty() => fleet::run_fleetsync(),
+        "fleetmirror" if rest.is_empty() => fleet::run_fleetmirror(),
+        "fleetsync" | "fleetmirror" => {
+            eprintln!("usage: cellertools {command} (no arguments; settings in the environment)");
+            2
+        }
         "record" => publish::run_record(rest),
         "foreign-hostname" => publish::run_foreign_hostname(rest),
         "descriptor" => publish::run_descriptor(rest),

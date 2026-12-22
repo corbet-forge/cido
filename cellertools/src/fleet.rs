@@ -70,7 +70,7 @@ fn wait_api(state: &Path, url: &str, cache: &str, who: &str) -> Res<()> {
 }
 
 /// `celler login NAME URL "$(cat "$CREDENTIALS_DIRECTORY/push-token")"`. The token goes in the argument list as it always did
-/// (the client takes it there); an unreadable token file is a message and an empty token, as with `cat` inside `$(...)`.
+/// (the client takes it there); an unreadable token file is a message and the end of the run.
 fn login(state: &Path, name: &str, url: &str) -> Res<()> {
     let dir = std::env::var("CREDENTIALS_DIRECTORY").map_err(|_| {
         eprintln!("CREDENTIALS_DIRECTORY: unbound variable");
@@ -82,13 +82,26 @@ fn login(state: &Path, name: &str, url: &str) -> Res<()> {
             .trim_end_matches('\n')
             .to_owned(),
         Err(e) => {
-            eprintln!("cat: {file}: {e}");
-            String::new()
+            eprintln!("{file}: {e}");
+            return Err(Fail(1));
         }
     };
     match run_quiet(tool(state, "celler").args(["login", name, url, &token])) {
         0 => Ok(()),
         rc => Err(Fail(rc)),
+    }
+}
+
+/// What a read gave, `None` when there is no such file. Any other failure ends the run: a file that is there but cannot
+/// be read is never taken for an empty one.
+fn present<T>(who: &str, path: &str, read: std::io::Result<T>) -> Res<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            eprintln!("{who}: {path}: {e}");
+            Err(Fail(1))
+        }
     }
 }
 
@@ -205,21 +218,28 @@ fn fleetsync() -> Res<()> {
         return Err(Fail(1));
     }
     // the package pins: the first line of every plain file, a store path
-    let mut pin_names: Vec<String> = fs::read_dir(&pins)
-        .map(|d| {
-            d.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.starts_with('.'))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut pin_names: Vec<String> = Vec::new();
+    if let Some(entries) = present(SYNC, &pins, fs::read_dir(&pins))? {
+        for entry in entries {
+            let Some(entry) = present(SYNC, &pins, entry)? else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                pin_names.push(name);
+            }
+        }
+    }
     pin_names.sort();
     for pin_name in pin_names {
         let pin = format!("{pins}/{pin_name}");
-        if !fs::metadata(&pin).map(|m| m.is_file()).unwrap_or(false) {
+        let Some(meta) = present(SYNC, &pin, fs::metadata(&pin))? else {
+            continue;
+        };
+        if !meta.is_file() {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&pin) else {
+        let Some(text) = present(SYNC, &pin, fs::read_to_string(&pin))? else {
             continue;
         };
         let Some(end) = text.find('\n') else { continue }; // `read` fails on a first line without a newline
@@ -265,7 +285,7 @@ fn fleetsync() -> Res<()> {
         }
         seen = format!("{seen} sha256:{hex} ");
         let release = format!("{origin}/releases/{hex}.json");
-        if fs::File::open(&release).is_err() {
+        if present(SYNC, &release, fs::File::open(&release))?.is_none() {
             eprintln!("{SYNC}: note: the promoted set {hex} has no release file");
             continue;
         }
@@ -441,7 +461,8 @@ fn fleetmirror() -> Res<()> {
         }
         // the last publication's request: best effort (a path this store no longer holds and cannot substitute from the local
         // Celler is dropped with a note)
-        if let Ok(bytes) = fs::read(&request) {
+        let request_name = request.to_string_lossy();
+        if let Some(bytes) = present(MIRROR, &request_name, fs::read(&request))? {
             let text = String::from_utf8_lossy(&bytes).into_owned();
             for r in terminated_lines(&text) {
                 if !r.starts_with("/nix/store/") {

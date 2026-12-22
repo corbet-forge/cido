@@ -6,32 +6,28 @@
 //! target by name (`pin`). Every line is tried; the exit is 1 when any line
 //! failed, else 0. A last plan line without a final newline is not read, and
 //! the last field of a line is the rest of the line after the seventh `|`.
+//! Unlike the old shell, a plan, results or targets file that cannot be read
+//! ends the run with exit 1 and a line naming it, before anything is done.
 
 use std::fs;
 use std::path::Path;
 
+use crate::publish::json::parse;
 use crate::publish::lease;
 use crate::publish::pin::pin_artifact;
 use crate::publish::record::{record, Args as RecordArgs};
-use crate::util::terminated_lines;
+use crate::util::{options, os_message, terminated_lines};
 
 const PROG: &str = "nixdeploy-build";
 const USAGE: &str =
     "usage: cellertools apply-plan --plan FILE --results FILE --targets FILE --lock-owner VALUE";
 
-fn option(args: &[String], name: &str) -> Option<String> {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == name {
-            return args.get(i + 1).cloned();
-        }
-        if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
-            return Some(value.to_owned());
-        }
-        i += 1;
-    }
-    None
+/// The text of one input file of `apply-plan`. A file that cannot be read is never taken for an empty one.
+fn input(path: &str) -> Result<String, i32> {
+    fs::read_to_string(path).map_err(|error| {
+        eprintln!("{PROG}: {path}: {}", os_message(&error));
+        1
+    })
 }
 
 /// The path of the first results line whose id matches `wanted_id` (the old
@@ -59,7 +55,19 @@ pub(crate) fn apply_publication_plan(
     if rc != 0 {
         return rc;
     }
-    let results_text = fs::read_to_string(results_file).unwrap_or_default();
+    let (results_text, plan_text, targets_text) =
+        match (input(results_file), input(plan_file), input(targets_file)) {
+            (Ok(results), Ok(plan), Ok(targets)) => (results, plan, targets),
+            _ => return 1,
+        };
+    if parse(&targets_text)
+        .ok()
+        .and_then(|t| t.as_object().map(|_| ()))
+        .is_none()
+    {
+        eprintln!("{PROG}: {targets_file}: not a JSON object");
+        return 1;
+    }
     let mut entries: Vec<(String, String)> = Vec::new();
     for line in terminated_lines(&results_text) {
         let mut fields = line.splitn(3, '|');
@@ -68,7 +76,6 @@ pub(crate) fn apply_publication_plan(
         let target = fields.next().unwrap_or("");
         entries.push((id.to_owned(), target.to_owned()));
     }
-    let plan_text = fs::read_to_string(plan_file).unwrap_or_default();
     let mut failed = false;
     for line in terminated_lines(&plan_text) {
         let mut fields = line.splitn(8, '|');
@@ -141,23 +148,14 @@ pub(crate) fn apply_publication_plan(
 }
 
 pub fn run_apply_plan(args: &[String]) -> i32 {
-    let plan = option(args, "--plan").unwrap_or_default();
-    let results = option(args, "--results").unwrap_or_default();
-    let targets = option(args, "--targets").unwrap_or_default();
-    let lock_owner = option(args, "--lock-owner");
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        let flag = arg.split('=').next().unwrap_or(arg.as_str());
-        match flag {
-            "--plan" | "--results" | "--targets" | "--lock-owner" => {
-                i += if arg.contains('=') { 1 } else { 2 };
-            }
-            _ => {
-                eprintln!("{USAGE}");
-                return 2;
-            }
-        }
+    let names = ["--plan", "--results", "--targets", "--lock-owner"];
+    let Some([Some(plan), Some(results), Some(targets), lock_owner]) = options(args, names) else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    if plan.is_empty() || results.is_empty() || targets.is_empty() {
+        eprintln!("{USAGE}");
+        return 2;
     }
     apply_publication_plan(&plan, &results, &targets, lock_owner.as_deref())
 }

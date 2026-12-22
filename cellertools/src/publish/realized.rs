@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::publish::lease;
-use crate::util::{run, run_quiet, terminated_lines};
+use crate::util::{options, run, run_quiet, terminated_lines};
 
 const PROG: &str = "nixdeploy-build";
 
@@ -153,27 +153,29 @@ fn is_executable(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == name)
-        .map(|w| w[1].as_str())
-}
+const USAGE: &str = "usage: cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]";
 
 pub fn run_push_realized(args: &[String]) -> i32 {
-    let results = option(args, "--results");
-    let url = option(args, "--url");
-    let token_file = option(args, "--token-file");
-    let client = option(args, "--client");
-    let lock_owner = option(args, "--lock-owner");
-    let cache = option(args, "--cache");
-    let (Some(results), Some(url), Some(token_file), Some(client), Some(cache)) =
-        (results, url, token_file, client, cache)
+    let Some([Some(results), Some(url), Some(token_file), Some(client), Some(cache), lock_owner]) =
+        options(
+            args,
+            [
+                "--results",
+                "--url",
+                "--token-file",
+                "--client",
+                "--cache",
+                "--lock-owner",
+            ],
+        )
     else {
-        eprintln!("usage: cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]");
+        eprintln!("{USAGE}");
         return 2;
     };
+    let (results, url, token_file) = (results.as_str(), url.as_str(), token_file.as_str());
+    let (client, cache, lock_owner) = (client.as_str(), cache.as_str(), lock_owner.as_deref());
     let Some((server, cache_name)) = parse_cache(cache) else {
-        eprintln!("usage: cellertools push-realized --results FILE --url URL --cache SERVER:CACHE --token-file PATH --client PATH [--lock-owner VALUE]");
+        eprintln!("{USAGE}");
         return 2;
     };
 

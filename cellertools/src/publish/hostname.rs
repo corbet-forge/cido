@@ -38,7 +38,7 @@ pub fn run_foreign_hostname(args: &[String]) -> i32 {
         }
         if arg == "--legacy" {
             legacy = true;
-        } else if selector.is_none() {
+        } else if selector.is_none() && !arg.starts_with('-') {
             selector = Some(arg.clone());
         } else {
             eprintln!("{USAGE}\ncellertools: error: unrecognized arguments: {arg}");
