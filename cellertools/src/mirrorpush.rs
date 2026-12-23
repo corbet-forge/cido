@@ -37,7 +37,7 @@ use crate::util::{
 
 const PROG: &str = "celler-mirror-push";
 /// Paths per `nix-store -q --size` or `nix path-info` call (the argument list stays far below the system limit).
-pub(crate) const BATCH: usize = 2000;
+const BATCH: usize = 2000;
 /// The exit status of a run that put the public paths off for a newer request.
 pub(crate) const PUT_OFF: i32 = 3;
 /// The key name under which the public store signs.

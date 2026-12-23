@@ -6,10 +6,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::sleep;
+use std::sync::Mutex;
+use std::thread::{self, sleep};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::mirrorpush::{BATCH, PUT_OFF};
+use crate::mirrorpush::PUT_OFF;
 use crate::setfile::{set_id, set_targets, SetError};
 use crate::util::{
     capture, comm_only_first, env_nonempty, env_required, lines_text, mapfile_lines, run,
@@ -123,49 +124,75 @@ fn age_of(path: &Path) -> i64 {
     now() - stamp
 }
 
-/// Is every path of the closure of `root` served by `store`? Prints what is missing; the number of paths missing.
+/// Paths per question to a cache, and questions under way at once. Nix asks one path at a time, so over a long line the
+/// check is as fast as the number of askers.
+const ASK_BATCH: usize = 100;
+const ASKERS: usize = 8;
+
+/// The paths of `paths` that `store` does not serve, sorted. `path-info -r` prints nothing as soon as one path is missing, so
+/// this asks for every path, past the store's memory of earlier answers: of misses (a path pushed since) and of hits (a path
+/// the cache has lost since). A question that gets no answer proves nothing: its paths count as missing.
+fn not_served(state: &Path, who: &str, store: &str, paths: &[String], what: &str) -> Vec<String> {
+    let queue = Mutex::new(paths.chunks(ASK_BATCH));
+    let missing: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..ASKERS.min(paths.len().div_ceil(ASK_BATCH)) {
+            scope.spawn(|| loop {
+                let next = queue.lock().ok().and_then(|mut q| q.next());
+                let Some(chunk) = next else { break };
+                let (rc, out) = capture(
+                    tool(state, "nix-store")
+                        .args([
+                            "--store",
+                            store,
+                            "--option",
+                            "narinfo-cache-negative-ttl",
+                            "0",
+                            "--option",
+                            "narinfo-cache-positive-ttl",
+                            "0",
+                            "--check-validity",
+                            "--print-invalid",
+                        ])
+                        .args(chunk),
+                );
+                let found = if rc == 0 {
+                    mapfile_lines(&out)
+                } else {
+                    eprintln!("{who}: the {what} could not be asked (rc={rc})");
+                    chunk.to_vec()
+                };
+                if let Ok(mut m) = missing.lock() {
+                    m.extend(found);
+                }
+            });
+        }
+    });
+    sort_unique(missing.into_inner().unwrap_or_default())
+}
+
+/// Is every path of the closures of `roots` served by `store`? Each distinct path is asked once, however many roots hold it.
+/// Prints what is missing per root; the number of distinct paths missing.
 fn missing_from(
     state: &Path,
     who: &str,
     store: &str,
-    root: &str,
+    roots: &[String],
     files: (&str, &str),
     log: Option<&Path>,
     what: &str,
 ) -> Res<usize> {
-    let (rc, out) = capture(tool(state, "nix-store").args(["-qR", root]));
-    if rc != 0 {
-        return Err(Fail(rc));
-    }
-    let mut want = mapfile_lines(&out);
-    want.sort();
-    write(&state.join(files.0), &lines_text(&want))?;
-    // `path-info -r` prints nothing as soon as one path is missing; this asks for every path, past the store's memory of
-    // earlier misses
-    let mut missing: Vec<String> = Vec::new();
-    for chunk in want.chunks(BATCH) {
-        let (rc, out) = capture(
-            tool(state, "nix-store")
-                .args([
-                    "--store",
-                    store,
-                    "--option",
-                    "narinfo-cache-negative-ttl",
-                    "0",
-                    "--check-validity",
-                    "--print-invalid",
-                ])
-                .args(chunk),
-        );
-        if rc == 0 {
-            missing.extend(mapfile_lines(&out));
-        } else {
-            // no answer is no proof: all of them count as missing
-            eprintln!("{who}: the {what} could not be asked (rc={rc})");
-            missing.extend_from_slice(chunk);
+    let mut closures: Vec<(&String, Vec<String>)> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let (rc, out) = capture(tool(state, "nix-store").args(["-qR", root]));
+        if rc != 0 {
+            return Err(Fail(rc));
         }
+        closures.push((root, sort_unique(mapfile_lines(&out))));
     }
-    missing.sort();
+    let want = sort_unique(closures.iter().flat_map(|(_, c)| c.clone()).collect());
+    write(&state.join(files.0), &lines_text(&want))?;
+    let missing = not_served(state, who, store, &want, what);
     write(
         &state.join(files.1),
         &lines_text(&comm_only_first(&want, &missing)),
@@ -175,11 +202,14 @@ fn missing_from(
             let _ = f.write_all(lines_text(&missing).as_bytes());
         }
     }
-    if !missing.is_empty() {
-        eprintln!(
-            "{who}: {} paths of {root} are missing from the {what}",
-            missing.len()
-        );
+    for (root, closure) in &closures {
+        let n = closure
+            .iter()
+            .filter(|p| missing.binary_search(p).is_ok())
+            .count();
+        if n > 0 {
+            eprintln!("{who}: {n} paths of {root} are missing from the {what}");
+        }
     }
     Ok(missing.len())
 }
@@ -355,20 +385,17 @@ fn fleetsync() -> Res<()> {
     }
 
     // completeness of stable and the pins, as the cache serves them
-    let mut missing = 0;
     write(&state.join("missing"), "")?;
     let store = format!("{url}/{cache}");
-    for r in &required {
-        missing += missing_from(
-            &state,
-            SYNC,
-            &store,
-            r,
-            ("want", "have"),
-            Some(&state.join("missing")),
-            "cache",
-        )?;
-    }
+    let missing = missing_from(
+        &state,
+        SYNC,
+        &store,
+        &required,
+        ("want", "have"),
+        Some(&state.join("missing")),
+        "cache",
+    )?;
     if missing != 0 {
         return Err(Fail(1));
     }
@@ -454,14 +481,15 @@ fn fleetmirror() -> Res<()> {
     };
     let stable = format!("{origin}/channels/stable.json");
     let target = format!("{name}:{cache}");
-    let mut roots: Vec<String> = Vec::new();
-    // a pass per request seen at its start: a publication that replaced the request during the push is picked up by the next
-    // pass (three at most; the 30-minute run covers the rest)
+    // a pass per request seen at its start: a publication that replaced the request during the push or the check is picked up
+    // by the next pass (three at most; the 30-minute run covers the rest)
+    let mut missing = 0;
+    let store = format!("{mirror}/{cache}");
     let mut put_off: Vec<String> = Vec::new();
     for pass in 1..=3 {
         let seen = request_id();
         // as `mapfile < <(...)` does: a failing read of the set shows as an empty list
-        roots = set_targets(&stable, &hosts).unwrap_or_else(|e| {
+        let mut roots = set_targets(&stable, &hosts).unwrap_or_else(|e| {
             eprintln!("{}", e.msg);
             Vec::new()
         });
@@ -526,23 +554,25 @@ fn fleetmirror() -> Res<()> {
         } else {
             println!("{MIRROR}: unchanged and pushed {age}s ago");
         }
-        if request_id() == seen {
-            break;
+        if pass < 3 && request_id() != seen {
+            println!("{MIRROR}: a newer mirror request arrived during pass {pass}");
+            continue;
         }
-        println!("{MIRROR}: a newer mirror request arrived during pass {pass}");
-    }
-    let mut missing = 0;
-    let store = format!("{mirror}/{cache}");
-    for r in &roots {
-        missing += missing_from(
+        missing = missing_from(
             &state,
             MIRROR,
             &store,
-            r,
+            &roots,
             ("mirror-want", "mirror-have"),
             None,
             "mirror",
         )?;
+        // the check takes minutes over a long line, and nothing else starts this job meanwhile
+        if pass < 3 && request_id() != seen {
+            println!("{MIRROR}: a newer mirror request arrived during the check of pass {pass}");
+            continue;
+        }
+        break;
     }
     if missing != 0 {
         return Err(Fail(1));

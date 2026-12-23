@@ -42,11 +42,12 @@ impl Case {
         );
         stub(&bin, "celler-mirror-push", "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\n[ ! -e \"$FIX/push-fail\" ] || exit \"$(cat \"$FIX/push-fail\")\"\n");
         // nix-store -r P: fails for a path listed in $FIX/unrealizable; nix-store -qR P: P and the lines of $FIX/closure/<name of P>;
-        // nix-store --store URL ... --check-validity --print-invalid P...: the paths the cache does not serve ($FIX/have)
+        // nix-store --store URL ... --check-validity --print-invalid P...: the paths the cache does not serve ($FIX/have).
+        // As Nix does, it answers a path it saw before from its memory ($FIX/memory) unless told not to remember hits
         stub(
             &bin,
             "nix-store",
-            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) if [ -e \"$FIX/qr-fail\" ]; then printf '%s\\n' \"$2\"; exit \"$(cat \"$FIX/qr-fail\")\"; fi; printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  --store) printf 'nix-store %s\\n' \"$*\" >> \"$CALLS\"; [ ! -e \"$FIX/validity-fail\" ] || exit 1; shift 7; for p in \"$@\"; do grep -qxF -- \"$p\" \"$FIX/have\" || printf '%s\\n' \"$p\"; done ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) if [ -e \"$FIX/qr-fail\" ]; then printf '%s\\n' \"$2\"; exit \"$(cat \"$FIX/qr-fail\")\"; fi; printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  --store) printf 'nix-store %s\\n' \"$*\" >> \"$CALLS\"; [ ! -e \"$FIX/validity-fail\" ] || exit 1; case \"$*\" in *\"narinfo-cache-positive-ttl 0\"*) ;; *) touch \"$FIX/memory\"; serve=memory ;; esac; shift 10; for p in \"$@\"; do if grep -qxF -- \"$p\" \"$FIX/have\"; then echo \"$p\" >> \"$FIX/memory\"; elif [ -z \"${serve:-}\" ] || ! grep -qxF -- \"$p\" \"$FIX/memory\"; then printf '%s\\n' \"$p\"; fi; done ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
         );
         // nix path-info --sigs P...: the local signatures ($FIX/sigs, lines of `path<TAB>signature`)
         stub(&bin, "nix", "[ ! -r \"$FIX/sigs\" ] || cat \"$FIX/sigs\"\n");
@@ -189,7 +190,7 @@ fn sync_first_pass_pushes_stable_the_pin_and_the_set_before_it() {
         "/nix/store/1-h1\n/nix/store/2-h2\n/nix/store/4-pin\n"
     );
     assert_eq!(c.state("history"), "/nix/store/3-old\n");
-    has(&r.calls, "nix-store --store http://127.0.0.1:8080/fleet --option narinfo-cache-negative-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
+    has(&r.calls, "nix-store --store http://127.0.0.1:8080/fleet --option narinfo-cache-negative-ttl 0 --option narinfo-cache-positive-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
     // the id is the sha256 of required and history, as sha256sum of `cat required history` gives it
     let id = c.state("last-id");
     let mut digest = String::new();
@@ -359,7 +360,7 @@ fn mirror_pushes_the_targets_of_the_hosts_and_the_request_paths() {
         "celler-fleet-mirror: pushed 2 roots (pass 1, /nix/store/9-req)",
     );
     has(&r.o.out, "celler-fleet-mirror: all mirrored roots complete");
-    has(&r.calls, "nix-store --store https://mirror.example/fleet --option narinfo-cache-negative-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
+    has(&r.calls, "nix-store --store https://mirror.example/fleet --option narinfo-cache-negative-ttl 0 --option narinfo-cache-positive-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
     hasnt(&r.calls, "2-h2");
     // unchanged within a day: no push
     let r = c.run("fleetmirror", &[]);
@@ -481,6 +482,79 @@ fn sync_a_failing_closure_listing_fails_with_its_status() {
     let r = c.run("fleetsync", &[]);
     assert_eq!(r.o.code, 3, "{}", r.o.err);
     hasnt(&r.o.out, "all roots complete");
+}
+
+#[test]
+fn sync_a_path_the_cache_lost_after_it_was_remembered_is_missing() {
+    let mut c = Case::new();
+    assert_eq!(c.run("fleetsync", &[]).o.code, 0);
+    let have = fs::read_to_string(c.fix().join("have"))
+        .unwrap()
+        .replace("/nix/store/5-dep\n", "");
+    fs::write(c.fix().join("have"), have).unwrap();
+    let r = c.run("fleetsync", &[]);
+    assert_eq!(r.o.code, 1, "{}", r.o.out);
+    has(&c.state("missing"), "/nix/store/5-dep");
+}
+
+#[test]
+fn mirror_a_path_of_several_roots_is_asked_once() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("closure/2-h2"), "/nix/store/5-dep\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have"))
+        .unwrap()
+        .replace("/nix/store/5-dep\n", "");
+    fs::write(c.fix().join("have"), have).unwrap();
+    let r = c.run("fleetmirror", &[("MIRROR_HOSTS", "[\"h1\",\"h2\"]")]);
+    assert_eq!(r.o.code, 1);
+    let asked = r
+        .calls
+        .lines()
+        .filter(|l| l.contains("--check-validity"))
+        .map(|l| l.matches("/nix/store/5-dep").count())
+        .sum::<usize>();
+    assert_eq!(asked, 1, "{}", r.calls);
+    has(
+        &r.o.err,
+        "1 paths of /nix/store/1-h1 are missing from the mirror",
+    );
+    has(
+        &r.o.err,
+        "1 paths of /nix/store/2-h2 are missing from the mirror",
+    );
+}
+
+#[test]
+fn mirror_a_request_that_arrives_during_the_check_gets_another_pass() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("spool/request"), "/nix/store/9-req\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(c.fix().join("have"), format!("{have}/nix/store/6-new\n")).unwrap();
+    // the cache is asked, and meanwhile the publication writes a newer request
+    stub(
+        &c.root.path().join("bin"),
+        "nix-store",
+        "case $1 in\n  -r) ;;\n  -qR) printf '%s\\n' \"$2\" ;;\n  --store) printf '/nix/store/9-req\\n/nix/store/6-new\\n' > \"$SPOOL/request\" ;;\nesac\n",
+    );
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
+    has(&r.o.out, "arrived during the check of pass 1");
+    has(&r.o.out, "(pass 2, /nix/store/9-req)");
+}
+
+#[test]
+fn mirror_what_an_earlier_pass_missed_and_a_later_one_pushed_is_no_failure() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("spool/request"), "/nix/store/9-req\n").unwrap();
+    // the first question finds a path missing while a newer request is written; every later one finds all there
+    stub(
+        &c.root.path().join("bin"),
+        "nix-store",
+        "case $1 in\n  -r) ;;\n  -qR) printf '%s\\n' \"$2\" ;;\n  --store) if [ ! -e \"$FIX/asked\" ]; then touch \"$FIX/asked\"; printf '/nix/store/1-h1\\n'; printf '/nix/store/9-req\\n/nix/store/6-new\\n' > \"$SPOOL/request\"; fi ;;\nesac\n",
+    );
+    let r = c.run("fleetmirror", &[]);
+    has(&r.o.out, "(pass 2, ");
+    assert_eq!(r.o.code, 0, "{}", r.o.err);
 }
 
 /// A cache that cannot be asked proves nothing: every path counts as missing.
