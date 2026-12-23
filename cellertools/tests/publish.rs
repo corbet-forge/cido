@@ -26,7 +26,21 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let dir = tempfile::tempdir().unwrap();
+        Fixture::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    /// A fixture whose paths have the same length on every machine: where `xargs` ends a batch depends on the size
+    /// of the environment, which holds these paths, so a recording of two batches cannot sit below `TMPDIR`.
+    fn short() -> Fixture {
+        Fixture::in_dir(
+            tempfile::Builder::new()
+                .prefix("ct")
+                .tempdir_in("/tmp")
+                .unwrap(),
+        )
+    }
+
+    fn in_dir(dir: tempfile::TempDir) -> Fixture {
         let root = dir.path();
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
@@ -679,7 +693,7 @@ fn unwritable_tmpdir_is_exit_1_without_a_message() {
 /// recording of the old shell, byte for byte.
 #[test]
 fn seed_two_batches_first_fails_second_still_runs() {
-    let f = Fixture::new();
+    let f = Fixture::short();
     // 2600 paths of 60 bytes: two `xargs` batches, as in the split test.
     let long = format!("/nix/store/{}", "a".repeat(45));
     let mut nodes = String::new();
