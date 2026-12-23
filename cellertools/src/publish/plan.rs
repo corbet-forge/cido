@@ -6,8 +6,9 @@
 //! target by name (`pin`). Every line is tried; the exit is 1 when any line
 //! failed, else 0. A last plan line without a final newline is not read, and
 //! the last field of a line is the rest of the line after the seventh `|`.
-//! Unlike the old shell, a plan, results or targets file that cannot be read
-//! ends the run with exit 1 and a line naming it, before anything is done.
+//! Unlike the old shell, a plan or results file that cannot be read, or the targets
+//! file of a plan that names a plane, ends the run with exit 1 and a line naming
+//! it, before anything is done.
 
 use std::fs;
 use std::path::Path;
@@ -55,18 +56,21 @@ pub(crate) fn apply_publication_plan(
     if rc != 0 {
         return rc;
     }
-    let (results_text, plan_text, targets_text) =
-        match (input(results_file), input(plan_file), input(targets_file)) {
-            (Ok(results), Ok(plan), Ok(targets)) => (results, plan, targets),
-            _ => return 1,
-        };
-    if parse(&targets_text)
-        .ok()
-        .and_then(|t| t.as_object().map(|_| ()))
-        .is_none()
-    {
-        eprintln!("{PROG}: {targets_file}: not a JSON object");
+    let (Ok(results_text), Ok(plan_text)) = (input(results_file), input(plan_file)) else {
         return 1;
+    };
+    // Only a plane is recorded in the targets file: a build of packages alone has none.
+    let planes = terminated_lines(&plan_text)
+        .iter()
+        .any(|line| line.split('|').next() == Some("plane"));
+    if planes {
+        let Ok(targets_text) = input(targets_file) else {
+            return 1;
+        };
+        if !parse(&targets_text).is_ok_and(|t| t.as_object().is_some()) {
+            eprintln!("{PROG}: {targets_file}: not a JSON object");
+            return 1;
+        }
     }
     let mut entries: Vec<(String, String)> = Vec::new();
     for line in terminated_lines(&results_text) {

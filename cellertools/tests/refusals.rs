@@ -106,6 +106,12 @@ fn apply_plan_needs_its_three_files_named() {
 #[test]
 fn apply_plan_does_not_read_an_unreadable_file_as_empty() {
     let c = Case::new();
+    let plane = "plane|h|p|home-manager|-|-|pkg-a|-\n";
+    fs::write(
+        c.path("plan"),
+        format!("package|pkg-a|-|-|-|-|pkg-a|-\n{plane}"),
+    )
+    .unwrap();
     fs::create_dir(c.path("dir")).unwrap();
     fs::write(c.path("latin1"), [b'p', 0xe9, b'\n']).unwrap();
     for bad in ["missing", "dir", "latin1"] {
@@ -124,6 +130,15 @@ fn apply_plan_does_not_read_an_unreadable_file_as_empty() {
     assert_eq!(o.code, 1, "{}", o.err);
     assert!(o.err.contains("not a JSON object"), "{}", o.err);
     assert!(c.untouched());
+}
+
+/// A build of packages alone writes no targets file; its packages are pinned all the same.
+#[test]
+fn apply_plan_of_packages_alone_needs_no_targets_file() {
+    let c = Case::new();
+    let o = apply(&c, "plan", "results", "missing");
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert!(c.path("pins/pkg-a").is_file());
 }
 
 #[test]
