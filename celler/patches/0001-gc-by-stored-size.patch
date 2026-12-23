@@ -1,0 +1,429 @@
+gc: collect by size instead of by age; a narinfo request counts as use
+
+`[garbage-collection] max-stored-size`: unset keeps the collection by age. Set,
+no age deletes anything; objects go only while the chunks take more than this
+many bytes, what cache.nixos.org has signed first, then the longest unused.
+0 sets no limit. Tests in server/src/gc.rs (cargo test -p attic-server).
+
+---
+diff --git a/server/src/api/binary_cache.rs b/server/src/api/binary_cache.rs
+index c0fda37..a4e816f 100644
+--- a/server/src/api/binary_cache.rs
++++ b/server/src/api/binary_cache.rs
+@@ -149,6 +149,12 @@ async fn get_store_path_info(
+ 
+     req_state.set_public_cache(cache.is_public);
+ 
++    // Asking for a path is using it: whoever has it keeps asking, without
++    // downloading it again. A failed note does not fail the answer.
++    if let Err(e) = state.database().await?.note_object_use(object.id).await {
++        tracing::warn!("The use of object {} was not recorded: {}", object.id, e);
++    }
++
+     let mut narinfo = object.to_nar_info(&nar)?;
+ 
+     if narinfo.signature().is_none() {
+diff --git a/server/src/config.rs b/server/src/config.rs
+index a89edce..b7233b3 100644
+--- a/server/src/config.rs
++++ b/server/src/config.rs
+@@ -276,6 +276,18 @@ pub struct GarbageCollectionConfig {
+     #[serde(rename = "default-retention-period")]
+     #[serde(with = "humantime_serde", default = "default_default_retention_period")]
+     pub default_retention_period: Duration,
++
++    /// Collect by size instead of by age.
++    ///
++    /// When set, no object is deleted because of its age (retention periods are
++    /// ignored). Objects are deleted only while the stored chunks take more than
++    /// this many bytes: first those `cache.nixos.org` has signed, then the ones
++    /// unused for the longest time. `0` sets no limit: no object is deleted.
++    ///
++    /// Unset (default) keeps the collection by age.
++    #[serde(rename = "max-stored-size")]
++    #[serde(default)]
++    pub max_stored_size: Option<u64>,
+ }
+ 
+ impl CompressionConfig {
+@@ -328,6 +340,7 @@ impl Default for GarbageCollectionConfig {
+         Self {
+             interval: Duration::from_secs(43200),
+             default_retention_period: Duration::ZERO,
++            max_stored_size: None,
+         }
+     }
+ }
+diff --git a/server/src/database/mod.rs b/server/src/database/mod.rs
+index 1b844f7..04a18ef 100644
+--- a/server/src/database/mod.rs
++++ b/server/src/database/mod.rs
+@@ -57,6 +57,10 @@ pub trait AtticDatabase: Send + Sync {
+ 
+     /// Bumps the last accessed timestamp of an object.
+     async fn bump_object_last_accessed(&self, object_id: i64) -> ServerResult<()>;
++
++    /// Like [`Self::bump_object_last_accessed`], but writes at most once a day:
++    /// for requests that come in by the thousand.
++    async fn note_object_use(&self, object_id: i64) -> ServerResult<()>;
+ }
+ 
+ pub struct NarGuard {
+@@ -305,6 +309,25 @@ impl AtticDatabase for DatabaseConnection {
+         Ok(guard)
+     }
+ 
++    async fn note_object_use(&self, object_id: i64) -> ServerResult<()> {
++        let now = Utc::now();
++        let day_ago = now - chrono::Duration::days(1);
++
++        Object::update_many()
++            .col_expr(object::Column::LastAccessedAt, Expr::value(now))
++            .filter(object::Column::Id.eq(object_id))
++            .filter(
++                object::Column::LastAccessedAt
++                    .is_null()
++                    .or(object::Column::LastAccessedAt.lt(day_ago)),
++            )
++            .exec(self)
++            .await
++            .map_err(ServerError::database_error)?;
++
++        Ok(())
++    }
++
+     async fn bump_object_last_accessed(&self, object_id: i64) -> ServerResult<()> {
+         let now = Utc::now();
+ 
+diff --git a/server/src/gc.rs b/server/src/gc.rs
+index 95cb83a..5ebd9e1 100644
+--- a/server/src/gc.rs
++++ b/server/src/gc.rs
+@@ -7,9 +7,9 @@ use anyhow::{anyhow, Result};
+ use chrono::{Duration as ChronoDuration, Utc};
+ use futures::future::join_all;
+ use sea_orm::entity::prelude::*;
+-use sea_orm::query::QuerySelect;
+-use sea_orm::sea_query::{Expr, ExprTrait, LockBehavior, LockType, Query};
+-use sea_orm::{ConnectionTrait, FromQueryResult};
++use sea_orm::query::{QueryOrder, QuerySelect};
++use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockBehavior, LockType, Order, Query};
++use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
+ use tokio::sync::Semaphore;
+ use tokio::time;
+ use tracing::instrument;
+@@ -54,13 +54,92 @@ pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
+     tracing::info!("Running garbage collection...");
+ 
+     let state = StateInner::new(config).await;
+-    run_time_based_garbage_collection(&state).await?;
++    match state.config.garbage_collection.max_stored_size {
++        None => run_time_based_garbage_collection(&state).await?,
++        Some(0) => tracing::info!("No stored size limit is set: no object is deleted"),
++        Some(limit) => run_size_based_garbage_collection(&state, limit).await?,
++    }
+     run_reap_orphan_nars(&state).await?;
+     run_reap_orphan_chunks(&state).await?;
+ 
+     Ok(())
+ }
+ 
++/// The key name under which `cache.nixos.org` signs.
++const PUBLIC_KEY: &str = "cache.nixos.org-1:";
++
++/// Objects deleted between two measurements of the stored size.
++const SIZE_BATCH: u64 = 100;
++
++/// Bytes the chunks of the store take, as recorded at their upload.
++async fn stored_size(db: &DatabaseConnection) -> Result<u64> {
++    let sizes: Vec<Option<i64>> = Chunk::find()
++        .select_only()
++        .column(chunk::Column::FileSize)
++        .filter(chunk::Column::State.eq(ChunkState::Valid))
++        .into_tuple()
++        .all(db)
++        .await?;
++
++    Ok(sizes
++        .into_iter()
++        .flatten()
++        .map(|s| u64::try_from(s).unwrap_or(0))
++        .sum())
++}
++
++/// Deletes objects only while more than `limit` bytes are stored, the least
++/// valuable first: what can be fetched from the public cache, then the longest
++/// unused.
++#[instrument(skip_all)]
++async fn run_size_based_garbage_collection(state: &State, limit: u64) -> Result<()> {
++    let db = state.database().await?;
++    let mut objects_deleted = 0;
++
++    loop {
++        // What nothing refers to any more goes first: it must not count.
++        run_reap_orphan_nars(state).await?;
++        run_reap_orphan_chunks(state).await?;
++
++        let stored = stored_size(db).await?;
++        if stored <= limit {
++            tracing::info!(
++                "{stored} bytes stored, limit {limit}: deleted {objects_deleted} objects"
++            );
++            return Ok(());
++        }
++
++        let public = Expr::col((object::Entity, object::Column::Sigs))
++            .cast_as(Alias::new("text"))
++            .like(format!("%{PUBLIC_KEY}%"));
++        let last_use = Expr::cust("COALESCE(last_accessed_at, created_at)");
++
++        let ids: Vec<i64> = Object::find()
++            .select_only()
++            .column(object::Column::Id)
++            .order_by(public, Order::Desc)
++            .order_by(last_use, Order::Asc)
++            .order_by(object::Column::Id, Order::Asc)
++            .limit(SIZE_BATCH)
++            .into_tuple()
++            .all(db)
++            .await?;
++
++        if ids.is_empty() {
++            tracing::warn!("{stored} bytes stored, limit {limit}, and no object is left to delete");
++            return Ok(());
++        }
++
++        // The last batch may delete up to SIZE_BATCH - 1 objects more than the
++        // limit asks for.
++        let deletion = Object::delete_many()
++            .filter(object::Column::Id.is_in(ids))
++            .exec(db)
++            .await?;
++        objects_deleted += deletion.rows_affected;
++    }
++}
++
+ #[instrument(skip_all)]
+ async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
+     let db = state.database().await?;
+@@ -250,3 +329,220 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
+ 
+     Ok(())
+ }
++
++#[cfg(test)]
++mod tests {
++    use chrono::{DateTime, Duration as Days, Utc};
++    use sea_orm::{ActiveModelTrait, Set};
++
++    use super::*;
++    use crate::database::entity::Json as DbJson;
++    use crate::database::migration::{Migrator, MigratorTrait};
++    use crate::database::AtticDatabase;
++    use crate::storage::{LocalRemoteFile, RemoteFile};
++
++    /// A store on disk with one cache; each object has a NAR and a chunk of 100 bytes of its own.
++    struct Store {
++        dir: std::path::PathBuf,
++        config: Config,
++        db: DatabaseConnection,
++        cache: i64,
++    }
++
++    impl Drop for Store {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.dir);
++        }
++    }
++
++    impl Store {
++        async fn new(name: &str, garbage_collection: &str) -> Self {
++            let dir = std::env::temp_dir().join(format!("celler-gc-{}-{name}", std::process::id()));
++            std::fs::create_dir_all(dir.join("storage")).unwrap();
++            std::fs::write(dir.join("key"), b"secret").unwrap();
++            let config: Config = toml::from_str(&format!(
++                r#"
++                [database]
++                url = "sqlite://{root}/server.db?mode=rwc"
++                [storage]
++                type = "local"
++                path = "{root}/storage"
++                [jwt]
++                hs256-secret-key-file = "{root}/key"
++                [garbage-collection]
++                {garbage_collection}
++                "#,
++                root = dir.display()
++            ))
++            .unwrap();
++            let db = sea_orm::Database::connect(&config.database.url)
++                .await
++                .unwrap();
++            Migrator::up(&db, None).await.unwrap();
++            let cache = cache::ActiveModel {
++                name: Set("fleet".into()),
++                keypair: Set("unused".into()),
++                is_public: Set(true),
++                store_dir: Set("/nix/store".into()),
++                priority: Set(40),
++                upstream_cache_key_names: Set(DbJson(vec![])),
++                created_at: Set(Utc::now()),
++                retention_period: Set(Some(86400)),
++                ..Default::default()
++            }
++            .insert(&db)
++            .await
++            .unwrap()
++            .id;
++            Store {
++                dir,
++                config,
++                db,
++                cache,
++            }
++        }
++
++        async fn put(&self, name: &str, sig: &str, uploaded: i64, used: Option<i64>) -> i64 {
++            let ago = |days: i64| -> DateTime<Utc> { Utc::now() - Days::days(days) };
++            std::fs::write(self.dir.join("storage").join(name), [0u8; 100]).unwrap();
++            let file = RemoteFile::Local(LocalRemoteFile { name: name.into() });
++            let chunk = chunk::ActiveModel {
++                state: Set(ChunkState::Valid),
++                chunk_hash: Set(format!("sha256:{name}")),
++                chunk_size: Set(100),
++                file_size: Set(Some(100)),
++                compression: Set("none".into()),
++                remote_file_id: Set(file.remote_file_id()),
++                remote_file: Set(DbJson(file)),
++                holders_count: Set(0),
++                created_at: Set(ago(uploaded)),
++                ..Default::default()
++            }
++            .insert(&self.db)
++            .await
++            .unwrap();
++            let nar = nar::ActiveModel {
++                state: Set(NarState::Valid),
++                nar_hash: Set(format!("sha256:{name}")),
++                nar_size: Set(100),
++                compression: Set("none".into()),
++                num_chunks: Set(1),
++                completeness_hint: Set(true),
++                holders_count: Set(0),
++                created_at: Set(ago(uploaded)),
++                ..Default::default()
++            }
++            .insert(&self.db)
++            .await
++            .unwrap();
++            chunkref::ActiveModel {
++                nar_id: Set(nar.id),
++                seq: Set(0),
++                chunk_id: Set(Some(chunk.id)),
++                chunk_hash: Set(format!("sha256:{name}")),
++                compression: Set("none".into()),
++                ..Default::default()
++            }
++            .insert(&self.db)
++            .await
++            .unwrap();
++            object::ActiveModel {
++                cache_id: Set(self.cache),
++                nar_id: Set(nar.id),
++                store_path_hash: Set(format!("{name:0>32}")),
++                store_path: Set(format!("/nix/store/{name:0>32}-{name}")),
++                references: Set(DbJson(vec![])),
++                sigs: Set(DbJson(vec![sig.to_string()])),
++                created_at: Set(ago(uploaded)),
++                last_accessed_at: Set(used.map(ago)),
++                ..Default::default()
++            }
++            .insert(&self.db)
++            .await
++            .unwrap()
++            .id
++        }
++
++        /// Collect, and name what is left.
++        async fn collect(&self) -> Vec<String> {
++            run_garbage_collection_once(self.config.clone())
++                .await
++                .unwrap();
++            let mut left: Vec<String> = Object::find()
++                .all(&self.db)
++                .await
++                .unwrap()
++                .into_iter()
++                .map(|o| o.store_path_hash.trim_start_matches('0').to_string())
++                .collect();
++            left.sort();
++            left
++        }
++    }
++
++    #[tokio::test]
++    async fn without_a_limit_no_age_deletes_anything() {
++        let store = Store::new("nolimit", "max-stored-size = 0").await;
++        store.put("old", "fleet:x", 500, None).await;
++        assert_eq!(store.collect().await, ["old"]);
++    }
++
++    #[tokio::test]
++    async fn without_the_setting_the_collection_is_by_age() {
++        let store = Store::new("byage", "").await;
++        store.put("old", "fleet:x", 500, None).await;
++        store.put("new", "fleet:x", 0, None).await;
++        assert_eq!(store.collect().await, ["new"]);
++    }
++
++    #[tokio::test]
++    async fn under_the_limit_nothing_goes() {
++        let store = Store::new("under", "max-stored-size = 1000").await;
++        store.put("old", "cache.nixos.org-1:x", 500, None).await;
++        assert_eq!(store.collect().await, ["old"]);
++    }
++
++    #[tokio::test]
++    async fn over_the_limit_the_public_ones_go_first_and_then_the_longest_unused() {
++        // 150 objects of 100 bytes: 99 public ones and one of ours unused for long go in the first batch.
++        let store = Store::new("over", "max-stored-size = 5000").await;
++        for i in 0..99 {
++            store
++                .put(&format!("p{i}"), "cache.nixos.org-1:x", 1, None)
++                .await;
++        }
++        store.put("stale", "fleet:x", 400, None).await;
++        store.put("used", "fleet:x", 400, Some(1)).await;
++        for i in 0..49 {
++            store.put(&format!("n{i}"), "fleet:x", 2, None).await;
++        }
++        let left = store.collect().await;
++        assert_eq!(left.len(), 50, "{left:?}");
++        assert!(left.iter().all(|n| !n.starts_with('p') && n != "stale"));
++        assert!(left.contains(&"used".to_string()));
++        assert_eq!(stored_size(&store.db).await.unwrap(), 5000);
++        // The local store keeps a file below two directories named after its first letters.
++        assert!(!store.dir.join("storage/s/st/stale").exists());
++        assert!(store.dir.join("storage/u/us/used").exists());
++    }
++
++    #[tokio::test]
++    async fn a_noted_use_is_written_once_a_day() {
++        let store = Store::new("note", "").await;
++        let fresh = store.put("a", "fleet:x", 9, None).await;
++        store.db.note_object_use(fresh).await.unwrap();
++        let first = Object::find_by_id(fresh)
++            .one(&store.db)
++            .await
++            .unwrap()
++            .unwrap();
++        assert!(first.last_accessed_at.is_some());
++        store.db.note_object_use(fresh).await.unwrap();
++        let second = Object::find_by_id(fresh)
++            .one(&store.db)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(first.last_accessed_at, second.last_accessed_at);
++    }
++}

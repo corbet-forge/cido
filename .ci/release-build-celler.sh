@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The files of a celler release, made by the release run (`cidr release build`, program `celler`): the third-party source
-# pinned in celler/upstream.toml (one exact commit, no patches) and the two programs the fleet runs (`cellerd`, the
+# pinned in celler/upstream.toml (one exact commit), the patches of celler/patches applied in file name order, and the two programs the fleet runs (`cellerd`, the
 # server, and `celler`, the client) compiled as static x86_64 Linux executables (musl, linked by the toolchain's own
 # rust-lld), named <program>-v<version>-x86_64-unknown-linux-musl. The version and the output directory come from the
 # release run; promotion adds SHA256SUMS. The consumer checks the binary it deploys.
@@ -33,6 +33,12 @@ git -C "$src" checkout -q --detach FETCH_HEAD
 # Upstream pins one exact compiler for its own CI; a release uses the toolchain of this run, and a newer compiler's new
 # lint must not turn into a failed release.
 rm -f "$src/rust-toolchain.toml"
+# Our patches, in order; each one must apply to the tree the previous ones left. The patches carry their tests.
+patches=("$root"/celler/patches/*.patch)
+[ -e "${patches[0]}" ] || { echo "celler/patches holds no patch" >&2; exit 1; }
+for patch in "${patches[@]}"; do
+  git -C "$src" apply --whitespace=nowarn "$patch" || { echo "cannot apply $(basename "$patch")" >&2; exit 1; }
+done
 cd "$src"
 export CARGO_TARGET_DIR="$work/target"
 # No compiler cache, wrapper or incremental setting of the job's environment may touch the release's bytes: the same commit must
@@ -88,6 +94,8 @@ for bin in cellerd celler; do
   # Each release file must be a static binary that runs anywhere.
   file -b "$out" | grep -q 'static' || { echo "$bin is not statically linked: $(file -b "$out")" >&2; exit 1; }
   if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $bin" >&2; exit 1; fi
+  # The patch must be in the server: a string it adds, read from the binary itself.
+  if [ "$bin" = cellerd ]; then grep -a -q -F 'No stored size limit is set' "$out" || { echo "cellerd does not carry patch 0001" >&2; exit 1; }; fi
   # The program must start (a musl or linker fault shows here, not on the host).
   env -i "$out" --help >/dev/null || { echo "$bin does not start" >&2; exit 1; }
 done

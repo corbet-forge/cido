@@ -10,7 +10,7 @@ keeps them. This letter holds the packages below.
 | Package | Kind | What |
 |---|---|---|
 | [`cellertools`](cellertools/) | program | `cellertools`, one binary with the operational tools around a Celler cache: the cache operations `bootstrap`, `push`, `mirrorpush`, `fleetsync`, `fleetmirror` and the fleet publication subcommands `record`, `foreign-hostname`, `descriptor`, `targets-hosts`, `targets-planes`, `partial`, `push-realized`, `seed`, `pin`, `mirror-request`, `apply-plan`, `queue` (see below) |
-| [`celler/`](celler/) | third-party release | [Celler](https://github.com/celler-cache/celler) (Apache-2.0), the Nix binary cache server and client, compiled unpatched from one pinned upstream commit and released as two static programs |
+| [`celler/`](celler/) | third-party release | [Celler](https://github.com/celler-cache/celler) (Apache-2.0), the Nix binary cache server and client, compiled from one pinned upstream commit with our patches and released as two static programs |
 
 ## cellertools: operating a Celler cache
 
@@ -58,14 +58,15 @@ A release is the product `cellertools` (`program = "cellertools"` in `.ci/releas
 
 The tests run the real binary against stub programs and a fake server; none of them touches a real cache.
 
-## celler: the Nix cache server, unpatched
+## celler: the Nix cache server
 
 Upstream publishes no binaries, so this repository compiles its exact source and publishes the result as a release.
-Celler runs here without patches. Nothing is compiled on a commit; a deployment takes the released files by version
+Celler runs here with the patches of `celler/patches` (they carry Celler's licence, Apache-2.0). Nothing is compiled on a commit; a deployment takes the released files by version
 and checksum.
 
 | File | What it holds |
 |---|---|
+| `celler/patches/` | Our changes, applied in file name order. `0001`: with `max-stored-size` in `[garbage-collection]` the collection goes by size, not by age (only above the limit, `0` = no limit; what cache.nixos.org has first, then the longest unused), and a narinfo request counts as use. |
 | `celler/upstream.toml` | The upstream repository and one exact commit. The release build fetches that commit and refuses anything else (a branch or a tag is never trusted). |
 | `celler/pyproject.toml` | The release number. This is not a Python project: it is the one file a release table can read a version from. Upstream's own version stays at 0.1.0, so the number is ours and rises by one step in the commit that moves the pin. |
 | `.ci/release-build-celler.sh` | The release build: fetch the pinned commit, compile, check the result. |

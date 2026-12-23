@@ -4,4 +4,4 @@
 # one step in the same commit that moves the pin in celler/upstream.toml (a release number is used once).
 [project]
 name = "celler"
-version = "0.1.1"
+version = "0.1.2"

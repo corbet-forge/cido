@@ -5,3 +5,10 @@ path = "**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Julian Y. Richard Corbet"
 SPDX-License-Identifier = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
+
+# Our changes to Celler carry Celler's licence.
+[[annotations]]
+path = "celler/patches/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Julian Y. Richard Corbet"
+SPDX-License-Identifier = "Apache-2.0"
