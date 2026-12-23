@@ -41,18 +41,15 @@ impl Case {
             "printf 'celler %s\\n' \"$*\" >> \"$CALLS\"\n",
         );
         stub(&bin, "celler-mirror-push", "printf 'celler-mirror-push %s\\n' \"$*\" >> \"$CALLS\"\ncat > \"$FIX/mirror-push.stdin\"\n[ ! -e \"$FIX/push-fail\" ] || exit \"$(cat \"$FIX/push-fail\")\"\n");
-        // nix-store -r P: fails for a path listed in $FIX/unrealizable; nix-store -qR P: P and the lines of $FIX/closure/<name of P>
+        // nix-store -r P: fails for a path listed in $FIX/unrealizable; nix-store -qR P: P and the lines of $FIX/closure/<name of P>;
+        // nix-store --store URL ... --check-validity --print-invalid P...: the paths the cache does not serve ($FIX/have)
         stub(
             &bin,
             "nix-store",
-            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) if [ -e \"$FIX/qr-fail\" ]; then printf '%s\\n' \"$2\"; exit \"$(cat \"$FIX/qr-fail\")\"; fi; printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\"; ! grep -qxF -- \"$2\" \"$FIX/unrealizable\" ;;\n  -qR) if [ -e \"$FIX/qr-fail\" ]; then printf '%s\\n' \"$2\"; exit \"$(cat \"$FIX/qr-fail\")\"; fi; printf '%s\\n' \"$2\"; c=$FIX/closure/${2##*/}; [ ! -r \"$c\" ] || cat \"$c\" ;;\n  --store) printf 'nix-store %s\\n' \"$*\" >> \"$CALLS\"; [ ! -e \"$FIX/validity-fail\" ] || exit 1; shift 7; for p in \"$@\"; do grep -qxF -- \"$p\" \"$FIX/have\" || printf '%s\\n' \"$p\"; done ;;\n  *) echo \"stub nix-store: unexpected: $*\" >&2; exit 2 ;;\nesac\n",
         );
-        // nix path-info -r --store URL P: everything the cache serves ($FIX/have)
-        stub(
-            &bin,
-            "nix",
-            "printf 'nix %s\\n' \"$*\" >> \"$CALLS\"\nif [ -e \"$FIX/pathinfo-fail\" ]; then head -n 1 \"$FIX/have\"; exit 1; fi\ncat \"$FIX/have\"\n",
-        );
+        // nix path-info --sigs P...: the local signatures ($FIX/sigs, lines of `path<TAB>signature`)
+        stub(&bin, "nix", "[ ! -r \"$FIX/sigs\" ] || cat \"$FIX/sigs\"\n");
         let mut c = Case { root, n: 0 };
         c.fixture();
         c
@@ -192,7 +189,7 @@ fn sync_first_pass_pushes_stable_the_pin_and_the_set_before_it() {
         "/nix/store/1-h1\n/nix/store/2-h2\n/nix/store/4-pin\n"
     );
     assert_eq!(c.state("history"), "/nix/store/3-old\n");
-    has(&r.calls, "nix --extra-experimental-features nix-command path-info -r --store http://127.0.0.1:8080/fleet /nix/store/1-h1");
+    has(&r.calls, "nix-store --store http://127.0.0.1:8080/fleet --option narinfo-cache-negative-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
     // the id is the sha256 of required and history, as sha256sum of `cat required history` gives it
     let id = c.state("last-id");
     let mut digest = String::new();
@@ -362,7 +359,7 @@ fn mirror_pushes_the_targets_of_the_hosts_and_the_request_paths() {
         "celler-fleet-mirror: pushed 2 roots (pass 1, /nix/store/9-req)",
     );
     has(&r.o.out, "celler-fleet-mirror: all mirrored roots complete");
-    has(&r.calls, "nix --extra-experimental-features nix-command path-info -r --store https://mirror.example/fleet /nix/store/1-h1");
+    has(&r.calls, "nix-store --store https://mirror.example/fleet --option narinfo-cache-negative-ttl 0 --check-validity --print-invalid /nix/store/1-h1");
     hasnt(&r.calls, "2-h2");
     // unchanged within a day: no push
     let r = c.run("fleetmirror", &[]);
@@ -435,7 +432,7 @@ fn mirror_production_path_the_binarys_own_mirrorpush_pushes_the_closure_with_hom
     stub(
         &bin,
         "nix-store",
-        "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\" ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do echo 1000; done ;;\n  *) exit 2 ;;\nesac\n",
+        "case $1 in\n  -r) printf 'realize %s\\n' \"$2\" >> \"$CALLS\" ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do echo 1000; done ;;\n  --store) ;;\n  *) exit 2 ;;\nesac\n",
     );
     // CELLERTOOLS_MIRROR_PUSH empty = unset: the binary calls itself
     let r = c.run("fleetmirror", &[("CELLERTOOLS_MIRROR_PUSH", "")]);
@@ -486,17 +483,20 @@ fn sync_a_failing_closure_listing_fails_with_its_status() {
     hasnt(&r.o.out, "all roots complete");
 }
 
-/// `nix path-info ... | sort > have || true`: a failing `nix` is tolerated by the shell (`|| true`): what it printed counts, the
-/// rest is missing, and the run fails for that.
+/// A cache that cannot be asked proves nothing: every path counts as missing.
 #[test]
-fn sync_a_failing_path_info_leaves_the_rest_missing_and_fails() {
+fn sync_a_cache_that_cannot_be_asked_fails() {
     let mut c = Case::new();
-    fs::write(c.fix().join("pathinfo-fail"), "").unwrap();
+    fs::write(c.fix().join("validity-fail"), "").unwrap();
     let r = c.run("fleetsync", &[]);
     assert_eq!(r.o.code, 1, "{}", r.o.err);
     has(
         &r.o.err,
-        "paths of /nix/store/1-h1 are missing from the cache",
+        "celler-fleet-sync: the cache could not be asked (rc=1)",
+    );
+    has(
+        &r.o.err,
+        "2 paths of /nix/store/1-h1 are missing from the cache",
     );
     hasnt(&r.o.out, "all roots complete");
 }
@@ -511,18 +511,59 @@ fn mirror_a_failing_closure_listing_fails_with_its_status() {
     hasnt(&r.o.out, "all mirrored roots complete");
 }
 
-/// `nix path-info ... | sort > mirror-have || true` in the mirror job.
 #[test]
-fn mirror_a_failing_path_info_leaves_the_rest_missing_and_fails() {
+fn mirror_a_mirror_that_cannot_be_asked_fails() {
     let mut c = Case::new();
-    fs::write(c.fix().join("pathinfo-fail"), "").unwrap();
+    fs::write(c.fix().join("validity-fail"), "").unwrap();
     let r = c.run("fleetmirror", &[]);
     assert_eq!(r.o.code, 1, "{}", r.o.err);
     has(
         &r.o.err,
-        "paths of /nix/store/1-h1 are missing from the mirror",
+        "2 paths of /nix/store/1-h1 are missing from the mirror",
     );
     hasnt(&r.o.out, "all mirrored roots complete");
+}
+
+/// The real pusher: a request that arrives while our own paths cross puts the public ones off; the next pass sends the new
+/// request's own paths first and the public ones of both after them.
+#[test]
+fn mirror_a_newer_request_goes_before_the_old_public_paths() {
+    let mut c = Case::new();
+    let bin = c.root.path().join("bin");
+    fs::write(c.fix().join("spool/request"), "/nix/store/9-req\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(c.fix().join("have"), format!("{have}/nix/store/6-new\n")).unwrap();
+    fs::write(
+        c.fix().join("sigs"),
+        "/nix/store/5-dep\tcache.nixos.org-1:sig\n",
+    )
+    .unwrap();
+    // every batch is recorded with its paths; during the first one the publication writes a newer request
+    stub(&bin, "celler", "case \"$1\" in push) printf 'batch %s\\n' \"$(cat | tr '\\n' ' ')\" >> \"$CALLS\"; [ \"$(grep -c '^batch' \"$CALLS\")\" -gt 1 ] || printf '/nix/store/6-new\\n' > \"$SPOOL/request\" ;; esac\n");
+    stub(
+        &bin,
+        "nix-store",
+        "case $1 in\n  -r) ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do echo 1000; done ;;\n  --store) ;;\n  *) exit 2 ;;\nesac\n",
+    );
+    let r = c.run("fleetmirror", &[("CELLERTOOLS_MIRROR_PUSH", "")]);
+    assert_eq!(r.o.code, 0, "{}\n{}", r.o.err, r.calls);
+    let batches: Vec<&str> = r
+        .calls
+        .lines()
+        .filter(|l| l.starts_with("batch "))
+        .collect();
+    assert_eq!(
+        batches,
+        [
+            "batch /nix/store/1-h1 /nix/store/9-req ",
+            "batch /nix/store/1-h1 /nix/store/6-new /nix/store/9-req ",
+            "batch /nix/store/5-dep ",
+        ],
+        "{}",
+        r.calls
+    );
+    has(&r.o.out, "its own paths go first");
+    has(&r.o.out, "all mirrored roots complete");
 }
 
 /// `printf roots | sort -u | celler-mirror-push fra:fleet`: the pusher is the last stage; its status ends the unit, nothing is

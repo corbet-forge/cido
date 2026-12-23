@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::mirrorpush::{BATCH, PUT_OFF};
 use crate::setfile::{set_id, set_targets, SetError};
 use crate::util::{
     capture, comm_only_first, env_nonempty, env_required, lines_text, mapfile_lines, run,
@@ -139,22 +140,36 @@ fn missing_from(
     let mut want = mapfile_lines(&out);
     want.sort();
     write(&state.join(files.0), &lines_text(&want))?;
-    let mut cmd = tool(state, "nix");
-    cmd.args([
-        "--extra-experimental-features",
-        "nix-command",
-        "path-info",
-        "-r",
-        "--store",
-        store,
-        root,
-    ])
-    .stderr(Stdio::null());
-    let (_, out) = capture(&mut cmd);
-    let mut have = mapfile_lines(&out);
-    have.sort();
-    write(&state.join(files.1), &lines_text(&have))?;
-    let missing = comm_only_first(&want, &have);
+    // `path-info -r` prints nothing as soon as one path is missing; this asks for every path, past the store's memory of
+    // earlier misses
+    let mut missing: Vec<String> = Vec::new();
+    for chunk in want.chunks(BATCH) {
+        let (rc, out) = capture(
+            tool(state, "nix-store")
+                .args([
+                    "--store",
+                    store,
+                    "--option",
+                    "narinfo-cache-negative-ttl",
+                    "0",
+                    "--check-validity",
+                    "--print-invalid",
+                ])
+                .args(chunk),
+        );
+        if rc == 0 {
+            missing.extend(mapfile_lines(&out));
+        } else {
+            // no answer is no proof: all of them count as missing
+            eprintln!("{who}: the {what} could not be asked (rc={rc})");
+            missing.extend_from_slice(chunk);
+        }
+    }
+    missing.sort();
+    write(
+        &state.join(files.1),
+        &lines_text(&comm_only_first(&want, &missing)),
+    )?;
     if let Some(log) = log {
         if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(log) {
             let _ = f.write_all(lines_text(&missing).as_bytes());
@@ -442,6 +457,7 @@ fn fleetmirror() -> Res<()> {
     let mut roots: Vec<String> = Vec::new();
     // a pass per request seen at its start: a publication that replaced the request during the push is picked up by the next
     // pass (three at most; the 30-minute run covers the rest)
+    let mut put_off: Vec<String> = Vec::new();
     for pass in 1..=3 {
         let seen = request_id();
         // as `mapfile < <(...)` does: a failing read of the set shows as an empty list
@@ -475,14 +491,28 @@ fn fleetmirror() -> Res<()> {
                 }
             }
         }
-        let pushed = lines_text(&sort_unique(roots.clone()));
+        // the roots whose public paths were put off stay in this pass: everything is still pushed
+        roots.append(&mut put_off);
+        roots = sort_unique(roots);
+        let pushed = lines_text(&roots);
         let id = sha256_hex(pushed.as_bytes());
         let last_id = state.join("mirror-last-id");
         let last = read_state(&last_id);
         let age = age_of(&last_id);
         if id != last || age > DAY {
-            match push_with_stdin(&mut mirror_push_command(&state, &target), &pushed) {
+            let mut push = mirror_push_command(&state, &target);
+            // a newer request's own files go before these public ones; the last pass pushes everything
+            if pass < 3 {
+                push.env("MIRROR_REQUEST", &request)
+                    .env("MIRROR_REQUEST_SHA", &seen);
+            }
+            match push_with_stdin(&mut push, &pushed) {
                 0 => {}
+                PUT_OFF if pass < 3 && request_id() != seen => {
+                    println!("{MIRROR}: a newer mirror request arrived during pass {pass}; its own paths go first");
+                    put_off = roots.clone();
+                    continue;
+                }
                 rc => return Err(Fail(rc)),
             }
             write(&last_id, &id)?;

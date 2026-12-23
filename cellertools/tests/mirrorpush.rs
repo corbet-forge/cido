@@ -53,6 +53,12 @@ impl Fixture {
             "nix-store",
             "if [ \"$1\" = -qR ]; then\n  shift\n  [ -z \"${FAKE_QR_FAIL:-}\" ] || { printf '%s\\n' \"$1\"; exit \"$FAKE_QR_FAIL\"; }\n  for r in \"$@\"; do printf '%s\\n' \"$r\"; done\n  grep -v -F -e \"$FAKE_ROOT_1\" -e \"$FAKE_ROOT_2\" \"$FAKE_SIZES\" | cut -d' ' -f1\n  exit 0\nfi\n[ \"$1 $2\" = \"-q --size\" ] || exit 64\nshift 2\n[ -z \"${FAKE_SIZE_FAIL:-}\" ] || exit \"$FAKE_SIZE_FAIL\"\nfor p in \"$@\"; do grep -F \"$p \" \"$FAKE_SIZES\" | cut -d' ' -f2; done\n",
         );
+        // nix path-info --sigs P...: a path listed in FAKE_PUBLIC carries the public store's signature
+        stub(
+            f.dir.path(),
+            "nix",
+            "[ -z \"${FAKE_SIGS_FAIL:-}\" ] || exit 1\nfor p in \"$@\"; do case $p in /nix/store/*) k=ours-1:x; case \" ${FAKE_PUBLIC:-} \" in *\" $p \"*) k=\"cache.nixos.org-1:x ours-1:x\" ;; esac; printf '%s\\t%s\\n' \"$p\" \"$k\" ;; esac; done\n",
+        );
         // celler push [-j N] --no-closure --ignore-upstream-cache-filter [--stdin] CACHE [PATHS...]; behaviour from the environment
         stub(
             f.dir.path(),
@@ -80,6 +86,7 @@ impl Fixture {
             ("FAKE_ROOT_1", self.r1.clone()),
             ("FAKE_ROOT_2", self.r2.clone()),
             ("CELLER", d.join("celler").to_string_lossy().into_owned()),
+            ("NIX", d.join("nix").to_string_lossy().into_owned()),
             (
                 "NIX_STORE",
                 d.join("nix-store").to_string_lossy().into_owned(),
@@ -231,4 +238,104 @@ fn a_failing_size_listing_ends_the_run_with_the_xargs_status_and_pushes_nothing(
     assert_eq!(o.code, 123, "{}", o.err);
     assert_eq!(o.out, "");
     assert_eq!(f.log(), "");
+}
+
+/// The celler calls of a run as the paths each one carried.
+fn pushes(f: &Fixture) -> Vec<Vec<String>> {
+    f.log()
+        .lines()
+        .filter(|l| l.starts_with("celler|"))
+        .map(|l| {
+            l.split(['|', ' ', ',', ':'])
+                .filter(|w| w.starts_with(STORE))
+                .map(str::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn our_own_paths_cross_before_the_public_ones_whatever_their_size() {
+    let f = Fixture::new();
+    let public = format!("{} {}", f.s1, f.bigger);
+    let o = f.run(
+        &with(&[("MIRROR_BIG_JOBS", "1"), ("FAKE_PUBLIC", &public)]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let p = pushes(&f);
+    assert_eq!(p.len(), 4, "{p:?}");
+    assert_eq!(p[0].len(), 4, "our small paths: {p:?}");
+    assert!(!p[0].contains(&f.s1));
+    assert_eq!(p[1], std::slice::from_ref(&f.biggest), "our big path");
+    assert_eq!(
+        p[2],
+        std::slice::from_ref(&f.s1),
+        "then the public small one"
+    );
+    assert_eq!(
+        p[3],
+        std::slice::from_ref(&f.bigger),
+        "and the public big one"
+    );
+    assert!(o.out.contains("every path of our own is in mirror:fleet"));
+}
+
+#[test]
+fn signatures_that_cannot_be_read_make_every_path_ours() {
+    let f = Fixture::new();
+    let public = f.bigger.clone();
+    let o = f.run(
+        &with(&[("FAKE_PUBLIC", &public), ("FAKE_SIGS_FAIL", "1")]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    assert_eq!(pushes(&f).len(), 3);
+    assert!(o.err.contains("every path counts as our own"), "{}", o.err);
+}
+
+#[test]
+fn a_failing_public_part_does_not_hide_that_our_own_is_complete() {
+    let f = Fixture::new();
+    let public = f.bigger.clone();
+    let o = f.run(
+        &with(&[("FAKE_PUBLIC", &public), ("FAKE_FAIL_PATH", &public)]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 1);
+    assert!(o.out.contains("every path of our own is in mirror:fleet"));
+    assert!(!o.out.contains("done, every path of the closure"));
+}
+
+#[test]
+fn a_failing_big_path_of_our_own_does_not_stop_the_public_part() {
+    let f = Fixture::new();
+    let public = f.bigger.clone();
+    let o = f.run(
+        &with(&[("FAKE_PUBLIC", &public), ("FAKE_FAIL_PATH", &f.biggest)]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 1);
+    assert!(f.log().contains(&f.bigger));
+    assert!(!o.out.contains("every path of our own"));
+}
+
+#[test]
+fn a_changed_request_puts_the_public_paths_off() {
+    let f = Fixture::new();
+    let request = f.dir.path().join("request");
+    fs::write(&request, "newer\n").unwrap();
+    let request = request.to_string_lossy().into_owned();
+    let public = f.bigger.clone();
+    let o = f.run(
+        &with(&[
+            ("FAKE_PUBLIC", &public),
+            ("MIRROR_REQUEST", &request),
+            ("MIRROR_REQUEST_SHA", "of-the-old-request"),
+        ]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 3, "{}", o.err);
+    assert!(o.out.contains("every path of our own is in mirror:fleet"));
+    assert!(!f.log().contains(&f.bigger));
 }

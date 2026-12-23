@@ -4,34 +4,51 @@
 //!   cellertools mirrorpush SERVER:CACHE < roots
 //!
 //! Celler deduplicates only on the server, so every path the cache lacks crosses the line whole, and a failed upload keeps
-//! nothing. The closure is split by NAR size:
+//! nothing of that path (the paths that landed stay, and a later run asks the cache and sends only what it still lacks).
+//!
+//! Our own files cross first: what exists nowhere else, ahead of what the public store can serve as well. A path counts as
+//! public only when the LOCAL store holds a signature of `cache.nixos.org-1` for it (our caches drop that signature, so they
+//! are not asked); without one, or when signatures cannot be read, it counts as ours. Everything is pushed either way. Each
+//! of the two parts, own and then public, is split by NAR size:
 //!   small tier  every path of at most MIRROR_SMALL_MAX_MIB (default 64) in ONE batched push (-j MIRROR_SMALL_JOBS, default 4),
 //!               at most MIRROR_SMALL_ATTEMPTS (default 3) attempts of MIRROR_SMALL_TIMEOUT seconds (default 3600) each; a small
 //!               tier that fails every attempt ends the run.
 //!   big tier    every other path, smallest first, one `celler push` each (MIRROR_BIG_JOBS at once, default 2), each with
 //!               MIRROR_BIG_ATTEMPTS (default 2) attempts of MIRROR_BIG_TIMEOUT seconds (default 7200). One big path that fails
 //!               costs only itself.
-//! Exit status: 0 everything the roots need is in the cache, 1 something did not land, 2 no roots on stdin.
-//! Tools: CELLER (default `celler`) and NIX_STORE (default `nix-store`); the client's configuration (HOME, XDG_CONFIG_HOME)
+//! MIRROR_REQUEST (a file) with MIRROR_REQUEST_SHA (the sha256 of what the caller read from it): when the file no longer is
+//! that, no further public path is started and the run ends with status 3, so that the newer request's own files go first.
+//! Exit status: 0 everything the roots need is in the cache, 1 something did not land, 2 no roots on stdin, 3 the public
+//! part was put off for a newer request (never when a path of this run failed).
+//! Tools: CELLER (default `celler`), NIX_STORE (default `nix-store`) and NIX (default `nix`); the client's configuration (HOME, XDG_CONFIG_HOME)
 //! must already know the server.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
 
 use crate::util::{
-    capture, env_nonempty, lines_text, mapfile_lines, parse_duration, run_timeout, sort_unique,
-    Fail, Res, EXPANSION_ERROR,
+    capture, env_nonempty, lines_text, mapfile_lines, parse_duration, run_timeout, sha256_hex,
+    sort_unique, Fail, Res, EXPANSION_ERROR,
 };
 
 const PROG: &str = "celler-mirror-push";
-/// Paths per `nix-store -q --size` call (the argument list stays far below the system limit).
-const SIZE_BATCH: usize = 2000;
+/// Paths per `nix-store -q --size` or `nix path-info` call (the argument list stays far below the system limit).
+pub(crate) const BATCH: usize = 2000;
+/// The exit status of a run that put the public paths off for a newer request.
+pub(crate) const PUT_OFF: i32 = 3;
+/// The key name under which the public store signs.
+const PUBLIC_KEY: &str = "cache.nixos.org-1:";
 
 struct Settings {
     celler: String,
     nix_store: String,
+    nix: String,
+    /// The caller's request file and what it held when the caller read it.
+    request: Option<(String, String)>,
     small_max_text: String,
     small_max: u64,
     small_jobs: String,
@@ -67,6 +84,9 @@ fn settings() -> Res<Settings> {
     Ok(Settings {
         celler: env_nonempty("CELLER").unwrap_or_else(|| "celler".to_owned()),
         nix_store: env_nonempty("NIX_STORE").unwrap_or_else(|| "nix-store".to_owned()),
+        nix: env_nonempty("NIX").unwrap_or_else(|| "nix".to_owned()),
+        // an empty sha is a request file that was not there
+        request: env_nonempty("MIRROR_REQUEST").zip(std::env::var("MIRROR_REQUEST_SHA").ok()),
         small_max_text,
         small_max: u64::try_from(mib).unwrap_or(0).saturating_mul(1_048_576),
         small_jobs: int("MIRROR_SMALL_JOBS", "4")?.to_string(),
@@ -125,7 +145,7 @@ fn mirrorpush(args: &[String]) -> Res<()> {
     }
     let closure = sort_unique(out.lines().map(str::to_owned).collect());
     let mut sizes: Vec<String> = Vec::with_capacity(closure.len());
-    for chunk in closure.chunks(SIZE_BATCH) {
+    for chunk in closure.chunks(BATCH) {
         let (rc, out) = capture(
             Command::new(&s.nix_store)
                 .args(["-q", "--size"])
@@ -141,30 +161,143 @@ fn mirrorpush(args: &[String]) -> Res<()> {
         eprintln!("{PROG}: {} sizes for {} paths", sizes.len(), closure.len());
         return Err(Fail(1));
     }
-    let mut small: Vec<&str> = Vec::new();
-    let mut big: Vec<(u64, &str)> = Vec::new();
+    let public = public_paths(&s, &closure);
+    let mut own = Part::default();
+    let mut others = Part::default();
     for (path, size) in closure.iter().zip(&sizes) {
         let n = leading_number(size);
-        if n <= s.small_max {
-            small.push(path);
+        let part = if public.contains(path.as_str()) {
+            &mut others
         } else {
-            big.push((n, path));
+            &mut own
+        };
+        if n <= s.small_max {
+            part.small.push(path);
+        } else {
+            part.big.push((n, path));
         }
     }
-    big.sort(); // sort -n, ties by the whole line
+    own.big.sort(); // sort -n, ties by the whole line
+    others.big.sort();
     println!(
         "{PROG}: {} roots, closure of {} paths: {} small (<= {} MiB), {} big, to {target}",
         roots.len(),
         closure.len(),
-        small.len(),
+        own.small.len() + others.small.len(),
         s.small_max_text,
-        big.len()
+        own.big.len() + others.big.len()
+    );
+    println!(
+        "{PROG}: our own first: {} small and {} big paths; then public (signed by cache.nixos.org): {} small and {} big",
+        own.small.len(),
+        own.big.len(),
+        others.small.len(),
+        others.big.len()
     );
 
+    let (own_failed, _) = push_part(&s, &target, &own, &|| false)?;
+    if own_failed.is_empty() {
+        println!("{PROG}: every path of our own is in {target}");
+    } else {
+        report(&own_failed, own.big.len());
+    }
+    let newer = || request_changed(&s);
+    let public_count = others.small.len() + others.big.len();
+    let (public_failed, put_off) = if public_count > 0 && newer() {
+        (Vec::new(), true)
+    } else {
+        push_part(&s, &target, &others, &newer)?
+    };
+    if !public_failed.is_empty() {
+        report(&public_failed, others.big.len());
+    }
+    if put_off {
+        println!("{PROG}: a newer publication's request arrived: the remaining public paths wait for its own paths");
+    }
+    if !own_failed.is_empty() || !public_failed.is_empty() {
+        return Err(Fail(1));
+    }
+    if put_off {
+        return Err(Fail(PUT_OFF));
+    }
+    println!("{PROG}: done, every path of the closure is in {target}");
+    Ok(())
+}
+
+/// The paths of one part: the small ones for one batched push, the big ones (NAR size, path) one push each.
+#[derive(Default)]
+struct Part<'a> {
+    small: Vec<&'a str>,
+    big: Vec<(u64, &'a str)>,
+}
+
+/// The paths the local store holds a signature of the public store for. When the signatures cannot be read there are none:
+/// everything then counts as our own.
+fn public_paths(s: &Settings, closure: &[String]) -> HashSet<String> {
+    let mut public = HashSet::new();
+    for chunk in closure.chunks(BATCH) {
+        let (rc, out) = capture(
+            Command::new(&s.nix)
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "path-info",
+                    "--sigs",
+                ])
+                .args(chunk),
+        );
+        if rc != 0 {
+            eprintln!(
+                "{PROG}: the signatures cannot be read (rc={rc}): every path counts as our own"
+            );
+            return HashSet::new();
+        }
+        for line in out.lines() {
+            let mut words = line.split_whitespace();
+            let Some(path) = words.next() else { continue };
+            if words.any(|w| w.starts_with(PUBLIC_KEY)) {
+                public.insert(path.to_owned());
+            }
+        }
+    }
+    public
+}
+
+fn request_changed(s: &Settings) -> bool {
+    s.request.as_ref().is_some_and(|(file, seen)| {
+        let now = std::fs::read(file)
+            .ok()
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        now != *seen
+    })
+}
+
+fn report(failed: &[String], big: usize) {
+    eprintln!("{PROG}: {} of {big} big paths did not land:", failed.len());
+    for p in failed {
+        eprintln!("{PROG}:   {p}");
+    }
+}
+
+/// Push one part: (the big paths that did not land, whether `stop` kept big paths from being started). A small tier that
+/// fails every attempt ends the run.
+fn push_part(
+    s: &Settings,
+    target: &str,
+    part: &Part<'_>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Res<(Vec<String>, bool)> {
     // small tier
-    if !small.is_empty() {
-        let stdin: Vec<u8> =
-            lines_text(&small.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>()).into_bytes();
+    if !part.small.is_empty() {
+        let stdin: Vec<u8> = lines_text(
+            &part
+                .small
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .into_bytes();
         let mut done = false;
         let mut attempt = 1;
         while attempt <= s.small_attempts {
@@ -176,7 +309,7 @@ fn mirrorpush(args: &[String]) -> Res<()> {
                     "--no-closure",
                     "--ignore-upstream-cache-filter",
                     "--stdin",
-                    &target,
+                    target,
                 ]),
                 s.small_timeout,
                 Some(stdin.clone()),
@@ -201,14 +334,25 @@ fn mirrorpush(args: &[String]) -> Res<()> {
     }
 
     // big tier: smallest first, at most big_jobs at once
-    let queue = Mutex::new(big.iter().map(|(_, p)| *p).collect::<Vec<_>>().into_iter());
+    let queue = Mutex::new(
+        part.big
+            .iter()
+            .map(|(_, p)| *p)
+            .collect::<Vec<_>>()
+            .into_iter(),
+    );
     let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let stopped = AtomicBool::new(false);
     thread::scope(|scope| {
         for _ in 0..s.big_jobs {
             scope.spawn(|| loop {
                 let next = queue.lock().ok().and_then(|mut q| q.next());
                 let Some(path) = next else { break };
-                if !push_big(&s, &target, path) {
+                if stop() {
+                    stopped.store(true, Ordering::Relaxed);
+                    break;
+                }
+                if !push_big(s, target, path) {
                     if let Ok(mut f) = failed.lock() {
                         f.push(path.to_owned());
                     }
@@ -216,20 +360,10 @@ fn mirrorpush(args: &[String]) -> Res<()> {
             });
         }
     });
-    let failed = failed.into_inner().unwrap_or_default();
-    if !failed.is_empty() {
-        eprintln!(
-            "{PROG}: {} of {} big paths did not land:",
-            failed.len(),
-            big.len()
-        );
-        for p in &failed {
-            eprintln!("{PROG}:   {p}");
-        }
-        return Err(Fail(1));
-    }
-    println!("{PROG}: done, every path of the closure is in {target}");
-    Ok(())
+    Ok((
+        failed.into_inner().unwrap_or_default(),
+        stopped.load(Ordering::Relaxed),
+    ))
 }
 
 fn push_big(s: &Settings, target: &str, path: &str) -> bool {
