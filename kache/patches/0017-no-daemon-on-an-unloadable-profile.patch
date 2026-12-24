@@ -1,0 +1,343 @@
+From deb26d926dcdaafbc5a1292048b0fae41bf1c607 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:45:25 +0100
+Subject: [PATCH 5/5] daemon: start none that cannot load the selected AWS
+ profile
+
+A selected profile counted as credentials without looking at it. Its files are
+often named only by AWS_SHARED_CREDENTIALS_FILE in a build's environment; a
+daemon started by a client without the variable then served every client on
+the machine and failed each upload with "cannot load AWS profile". The profile
+is now loaded before a shared daemon is started: where it does not load, the
+client starts none, as with no credentials at all, and runs in-process, while
+a client that can load it starts a working one. A running daemon is still used.
+
+Only starting asks for a profile that loads: publishing to a running daemon
+does not. A client that may not start one leaves its upload in the spool for
+a daemon that can load the profile, and says once per build session why the
+build goes on without the remote.
+---
+ src/daemon.rs           | 111 +++++++++++++++++++++++++++++++++++-----
+ src/daemon/tests.rs     |  67 ++++++++++++++++++++++++
+ src/daemon_lifecycle.rs |   6 +--
+ src/remote_backend.rs   |  33 +++++++++++-
+ 4 files changed, 200 insertions(+), 17 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index e885e08..19b8b21 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -9355,11 +9355,13 @@ pub fn send_upload_job(
+             match start_daemon_background() {
+                 Ok(true) => {}
+                 Ok(false) | Err(_) => {
+-                    tracing::warn!(
+-                        crate_name,
+-                        key = key_short,
+-                        "could not reach or start daemon; upload remains queued durably"
+-                    );
++                    let message = "could not reach or start daemon; upload remains queued durably";
++                    if unloadable_profile(config).is_some() {
++                        // Said once, where the start was refused.
++                        tracing::debug!(crate_name, key = key_short, "{message}");
++                    } else {
++                        tracing::warn!(crate_name, key = key_short, "{message}");
++                    }
+                     return Ok(());
+                 }
+             }
+@@ -9765,11 +9767,77 @@ pub(crate) fn client_credential_chain_empty(config: &Config) -> bool {
+     if let Some(empty) = read_chain_empty_marker(config, &fingerprint) {
+         return empty;
+     }
+-    let empty = probe_chain_empty_blocking(s3);
++    let empty = probe_chain_blocking(s3, ChainQuestion::Empty);
+     write_chain_empty_marker(config, &fingerprint, empty);
+     empty
+ }
+ 
++/// The selected profile, when it is what this client would sign with and it
++/// does not load from this environment.
++fn unloadable_profile(config: &Config) -> Option<String> {
++    let RemoteBackendConfig::S3(s3) = &config.remote.as_ref()?.backend else {
++        return None;
++    };
++    if !profile_must_load(&s3.profile) {
++        return None;
++    }
++    // Its own verdict file is the emptiness test's: that one returns on the
++    // selected profile before it reads or writes it.
++    let fingerprint = chain_fingerprint(s3);
++    let cannot_sign = read_chain_empty_marker(config, &fingerprint).unwrap_or_else(|| {
++        let answer = probe_chain_blocking(s3, ChainQuestion::CannotSign);
++        write_chain_empty_marker(config, &fingerprint, answer);
++        answer
++    });
++    cannot_sign.then(|| {
++        s3.profile
++            .clone()
++            .filter(|profile| !profile.is_empty())
++            .unwrap_or_else(|| std::env::var("AWS_PROFILE").unwrap_or_default())
++    })
++}
++
++/// Whether this client may not START a shared daemon: its chain is empty, or
++/// its profile does not load, so the daemon would fail every upload of every
++/// client. Only starting asks this; publishing to a daemon does not. The
++/// second case is said once per build session, since the build goes on
++/// without the remote.
++pub(crate) fn daemon_start_refused(config: &Config) -> bool {
++    if client_credential_chain_empty(config) {
++        return true;
++    }
++    let Some(profile) = unloadable_profile(config) else {
++        return false;
++    };
++    crate::wrapper::warn_once_per_session(
++        &crate::wrapper::warn_marker_path("daemon-profile", &config.cache_dir),
++        crate::wrapper::WARN_SESSION_SECS,
++        &format!(
++            "[kache] warning: the AWS profile \"{profile}\" cannot be loaded from this environment \
++             and no daemon runs: not starting one, so this build goes on without the remote \
++             cache. Finished uploads wait in the spool for a daemon that can load it. Name the \
++             credentials file in AWS_SHARED_CREDENTIALS_FILE."
++        ),
++    );
++    true
++}
++
++/// Whether signing rests on a selected profile alone: one is selected and no
++/// keys come before it. Its files are named by the environment, so a daemon
++/// started by a client without those variables could sign nothing, and would
++/// go on failing every upload of every client it serves.
++fn profile_must_load(configured_profile: &Option<String>) -> bool {
++    let nonempty = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
++    let keys = (nonempty("KACHE_S3_ACCESS_KEY") && nonempty("KACHE_S3_SECRET_KEY"))
++        || nonempty("AWS_ACCESS_KEY_ID")
++        || nonempty("AWS_SECRET_ACCESS_KEY");
++    !keys
++        && (configured_profile
++            .as_deref()
++            .is_some_and(|profile| !profile.is_empty())
++            || nonempty("AWS_PROFILE"))
++}
++
+ /// Cheap synchronous evidence that the chain cannot be empty. Conservative in
+ /// one direction only: `true` always means "a probe would find something or
+ /// fail loud", never "empty". Mirrors `remote_backend`'s chain order —
+@@ -9936,7 +10004,13 @@ fn write_chain_empty_marker(config: &Config, fingerprint: &str, empty: bool) {
+ /// one. A thread that cannot start, or a probe task that panics, reads as
+ /// non-empty (fail open: the backend build or the first signed request says
+ /// the loud part).
+-fn probe_chain_empty_blocking(s3: &crate::config::S3RemoteConfig) -> bool {
++#[derive(Clone, Copy)]
++enum ChainQuestion {
++    Empty,
++    CannotSign,
++}
++
++fn probe_chain_blocking(s3: &crate::config::S3RemoteConfig, question: ChainQuestion) -> bool {
+     let s3 = s3.clone();
+     std::thread::Builder::new()
+         .name("kache-chain-probe".to_string())
+@@ -9945,9 +10019,16 @@ fn probe_chain_empty_blocking(s3: &crate::config::S3RemoteConfig) -> bool {
+                 .enable_all()
+                 .build();
+             match runtime {
+-                Ok(runtime) => {
+-                    runtime.block_on(crate::remote_backend::s3_credential_chain_empty(&s3))
+-                }
++                Ok(runtime) => runtime.block_on(async {
++                    match question {
++                        ChainQuestion::Empty => {
++                            crate::remote_backend::s3_credential_chain_empty(&s3).await
++                        }
++                        ChainQuestion::CannotSign => {
++                            crate::remote_backend::s3_cannot_sign(&s3).await
++                        }
++                    }
++                }),
+                 Err(_) => false,
+             }
+         })
+@@ -9986,6 +10067,12 @@ fn refuse_anonymous_shared_daemon(config: &Config) -> Option<String> {
+ /// chain. Auto-spawn paths stay silent (they just do not spawn); an operator
+ /// who asked gets the reason.
+ pub(crate) fn explicit_start_allowed(config: &Config) -> Result<()> {
++    if let Some(profile) = unloadable_profile(config) {
++        anyhow::bail!(
++            "the AWS profile \"{profile}\" cannot be loaded from this environment: not \
++             starting a shared daemon, which could upload nothing"
++        );
++    }
+     if let Some(reason) = refuse_anonymous_shared_daemon(config) {
+         anyhow::bail!("{reason}");
+     }
+@@ -10082,8 +10169,8 @@ fn send_build_started_with(
+             // An empty chain never spawns the shared daemon: it would run
+             // anonymously and skip every later credentialed client's uploads.
+             // A running daemon still gets the hint; nothing new starts.
+-            if let Some(reason) = refuse_anonymous_shared_daemon(config) {
+-                tracing::debug!("build-started hint: {reason}");
++            if daemon_start_refused(config) {
++                tracing::debug!("build-started hint: no daemon is started from here");
+                 return;
+             }
+             tracing::debug!("build-started hint: starting daemon after {error:#}");
+diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
+index 352506b..577b77a 100644
+--- a/src/daemon/tests.rs
++++ b/src/daemon/tests.rs
+@@ -6175,6 +6175,73 @@ fn empty_client_build_hint_never_spawns_a_daemon() {
+     assert!(client_credential_chain_empty(&config));
+ }
+ 
++/// A selected profile must load for a daemon to be STARTED: a client whose
++/// environment does not name the credentials file starts none, since that
++/// daemon would fail every upload of every client, and says so.
++#[test]
++fn a_profile_that_does_not_load_starts_no_shared_daemon() {
++    let _lock = crate::config::tests::config_path_lock();
++    let dir = tempfile::tempdir().unwrap();
++    let _keyless = hold_keyless_env(dir.path());
++    let config = profile_test_config(dir.path());
++    assert!(
++        !client_credential_chain_empty(&config),
++        "publishing goes on"
++    );
++    assert!(daemon_start_refused(&config));
++    assert!(explicit_start_allowed(&config).is_err());
++    let request = BuildStartedRequest {
++        intent: kache_core::BuildIntent::default(),
++        session_id: "profile-fixture".to_string(),
++        client_epoch: 0,
++        client_version: None,
++    };
++    send_build_started_with(&config, request, || panic!("no daemon from this client"));
++    assert!(
++        crate::wrapper::warn_marker_path("daemon-profile", &config.cache_dir).exists(),
++        "the build is told once"
++    );
++
++    let credentials = dir.path().join("credentials-of-the-job");
++    std::fs::write(
++        &credentials,
++        "[cache]\naws_access_key_id = mock\naws_secret_access_key = mock\n",
++    )
++    .unwrap();
++    let _file = EnvVarForTest::set("AWS_SHARED_CREDENTIALS_FILE", credentials.as_os_str());
++    assert!(!daemon_start_refused(&config));
++    assert!(explicit_start_allowed(&config).is_ok());
++}
++
++fn profile_test_config(dir: &Path) -> Config {
++    let mut config = s3_test_config(dir);
++    let RemoteBackendConfig::S3(s3) = &mut config.remote.as_mut().unwrap().backend else {
++        unreachable!("an S3 fixture");
++    };
++    s3.profile = Some("cache".to_string());
++    config
++}
++
++/// A daemon that runs may well be able to load the profile: the client hands
++/// it the upload whether or not it could load the profile itself.
++#[cfg(unix)]
++#[test]
++fn an_upload_reaches_a_running_daemon_from_a_client_that_cannot_load_the_profile() {
++    let _lock = crate::config::tests::config_path_lock();
++    let dir = tempfile::tempdir().unwrap();
++    let _keyless = hold_keyless_env(dir.path());
++    let config = profile_test_config(dir.path());
++    let key = "a".repeat(64);
++    seed_store_entry(&config, &key, "serde", dir.path());
++    std::fs::create_dir_all(config.socket_path().parent().unwrap()).unwrap();
++    let _daemon = std::os::unix::net::UnixListener::bind(config.socket_path()).unwrap();
++    send_upload_job(&config, &key, dir.path(), "serde").unwrap();
++    let queued = std::fs::read_dir(config.upload_spool_dir())
++        .map(|entries| entries.count())
++        .unwrap_or(0);
++    assert_eq!(queued, 1, "the upload intent for the running daemon");
++}
++
+ /// A credentialed client still spawns: the same hint calls the starter when
+ /// the chain is non-empty. (The starter declines here; the assertion is that
+ /// it was asked at all.)
+diff --git a/src/daemon_lifecycle.rs b/src/daemon_lifecycle.rs
+index 0006fc9..5cec1b3 100644
+--- a/src/daemon_lifecycle.rs
++++ b/src/daemon_lifecycle.rs
+@@ -74,10 +74,10 @@ fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Res
+     // skipped. Explicit commands (`daemon start`, `restart`) add their own
+     // loud error before calling; this stays silent because the wrapper calls
+     // it on every compile.
+-    if super::client_credential_chain_empty(config) {
++    if super::daemon_start_refused(config) {
+         tracing::debug!(
+-            "not starting a shared daemon: the S3 credential chain is empty; \
+-             running in-process instead"
++            "not starting a shared daemon: no usable S3 credentials here; running \
++             in-process instead"
+         );
+         return Ok(Ensured::TimedOut);
+     }
+diff --git a/src/remote_backend.rs b/src/remote_backend.rs
+index 09d67fe..29e8892 100644
+--- a/src/remote_backend.rs
++++ b/src/remote_backend.rs
+@@ -1228,11 +1228,40 @@ pub(crate) async fn s3_credential_chain_empty(config: &S3RemoteConfig) -> bool {
+     chain_empty_with(kache_s3_keys(), config.profile.clone(), &config.region).await
+ }
+ 
++/// Whether a backend built here could sign nothing: the chain is empty, or
++/// the selected profile does not load. What a shared daemon is not started on.
++pub(crate) async fn s3_cannot_sign(config: &S3RemoteConfig) -> bool {
++    cannot_sign_with(kache_s3_keys(), config.profile.clone(), &config.region).await
++}
++
++async fn cannot_sign_with(
++    kache_keys: Option<Credential>,
++    profile: Option<String>,
++    region: &str,
++) -> bool {
++    matches!(
++        resolve_chain(kache_keys, profile, region).await,
++        Some(Ok(None) | Err(CredentialFailure::Profile { .. }))
++    )
++}
++
+ async fn chain_empty_with(
+     kache_keys: Option<Credential>,
+     profile: Option<String>,
+     region: &str,
+ ) -> bool {
++    matches!(
++        resolve_chain(kache_keys, profile, region).await,
++        Some(Ok(None))
++    )
++}
++
++/// The chain's answer here; `None` when it could not be asked.
++async fn resolve_chain(
++    kache_keys: Option<Credential>,
++    profile: Option<String>,
++    region: &str,
++) -> Option<Result<Option<(Credential, String)>, CredentialFailure>> {
+     // Same proviso as `s3_backend`: reqwest is compiled with
+     // rustls-no-provider, so install ring before the probe builds its HTTP
+     // client. Process-wide and idempotent.
+@@ -1247,9 +1276,9 @@ async fn chain_empty_with(
+         Ok(context) => context,
+         // Fail open: the backend build (or the first signed request) surfaces
+         // a broken probe louder than a spawn guard can.
+-        Err(_) => return false,
++        Err(_) => return None,
+     };
+-    matches!(probe.resolve(&context).await, Ok(None))
++    Some(probe.resolve(&context).await)
+ }
+ 
+ /// The S3 backend, signing with `kache_keys` when given and otherwise with
+-- 
+2.56.1
+

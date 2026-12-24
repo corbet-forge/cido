@@ -87,7 +87,7 @@ install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target
 actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
 [ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0010 and 0012 in file name order; 0011 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
+# (0001 .. 0010 and 0012 .. 0017 in file name order; 0011 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
 markers=(
   "rust-lld/rustc"
   "linux-crt-placements-v3"
@@ -100,6 +100,11 @@ markers=(
   "version query: running the compiler directly"
   "size pressure ranks by rebuild time saved per byte"
   "to v3 pack (dense, no hole query)"
+  "cgroup not at its own path under"
+  "prestage: states looked at under their lock"
+  "periodic GC: swept not long ago"
+  "gc: nothing may be removed, the index is not read through"
+  "cannot be loaded from this environment"
 )
 engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
 client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"

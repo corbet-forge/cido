@@ -1,0 +1,160 @@
+From e584c11e92657119e1b1607a666714b17e60f6ac Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:34:36 +0100
+Subject: [PATCH 3/5] gc: one periodic sweep per store and interval, not per
+ daemon
+
+A daemon's periodic clean-up starts at once when the daemon starts. Where
+daemons come and go, one per job, every one of them swept the store again.
+The end of a sweep is now written into the store (gc.swept, replaced
+atomically), and a periodic sweep that finds a time younger than five hours
+there does nothing, unless a size sweep is due. A sweep that does not finish
+writes nothing, so it never holds back the next one. `kache gc` is not
+affected.
+---
+ src/daemon.rs       | 46 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/daemon/tests.rs | 40 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 84 insertions(+), 2 deletions(-)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index a35bf90..cc82c17 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -2465,6 +2465,46 @@ const PERIODIC_GC_RETRY: Duration = Duration::from_secs(600);
+ /// How many times a periodic sweep asks again for the stores it found held,
+ /// [`PERIODIC_GC_RETRY`] apart: an hour, well inside the six-hour interval.
+ const PERIODIC_GC_RETRIES: u32 = 6;
++
++/// A store swept less than this long ago is left alone by the next periodic
++/// sweep, whichever daemon swept it. Under the six-hour interval, so the
++/// daemon that swept finds its own next tick due.
++const PERIODIC_GC_MIN_GAP: Duration = Duration::from_secs(5 * 3600);
++
++/// The file in a store's directory holding the unix time, in seconds, its
++/// last periodic sweep ended.
++const LAST_SWEEP_FILE: &str = "gc.swept";
++
++/// Whether a periodic sweep of the store of `config` has nothing to do: one
++/// ended less than [`PERIODIC_GC_MIN_GAP`] before `now`, and no size sweep is
++/// due. A sweep that did not finish left no time, so the next one runs.
++fn periodic_sweep_done(config: &Config, now: SystemTime) -> bool {
++    let recent = std::fs::read_to_string(config.store_dir().join(LAST_SWEEP_FILE))
++        .ok()
++        .and_then(|text| text.trim().parse::<u64>().ok())
++        .and_then(|at| {
++            now.duration_since(UNIX_EPOCH + Duration::from_secs(at))
++                .ok()
++        })
++        .is_some_and(|age| age < PERIODIC_GC_MIN_GAP);
++    recent
++        && Store::open(config)
++            .and_then(|store| store.physical_size())
++            .is_ok_and(|size| !crate::wrapper::auto_gc_sweep_due(config, size))
++}
++
++fn record_periodic_sweep(config: &Config, now: SystemTime) {
++    let Ok(since) = now.duration_since(UNIX_EPOCH) else {
++        return;
++    };
++    let path = config.store_dir().join(LAST_SWEEP_FILE);
++    let partial = path.with_extension(format!("swept.{}", std::process::id()));
++    let written = std::fs::write(&partial, since.as_secs().to_string())
++        .and_then(|()| std::fs::rename(&partial, &path));
++    if let Err(error) = written {
++        tracing::debug!("gc: could not record the sweep's time: {error}");
++    }
++}
+ /// How often the daemon reads its resident memory to see whether a heap
+ /// trim is due (`HeapTrimGate`): one small `/proc` read.
+ #[cfg(all(target_os = "linux", target_env = "gnu"))]
+@@ -6877,9 +6917,13 @@ impl Daemon {
+                 tracing::info!(store = %path.display(), "periodic GC: skipping volume shard with no index");
+                 continue;
+             };
++            if periodic_sweep_done(&config, SystemTime::now()) {
++                tracing::info!(store = %path.display(), "periodic GC: swept not long ago");
++                continue;
++            }
+             match self.run_gc_store(&config, policy, GcDriver::Periodic) {
+                 Ok(report) if report.total.skipped => held.push(path),
+-                Ok(_) => {}
++                Ok(_) => record_periodic_sweep(&config, SystemTime::now()),
+                 Err(error) => {
+                     tracing::warn!(store = %path.display(), "periodic GC failed: {error:#}")
+                 }
+diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
+index dfb7989..b34789c 100644
+--- a/src/daemon/tests.rs
++++ b/src/daemon/tests.rs
+@@ -3550,7 +3550,9 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+         "the main sweep must prune the runtime marker"
+     );
+ 
+-    // A held shard is asked again too, and swept once let go.
++    // A held shard is asked again too, and swept once let go. It was swept
++    // above, so that is forgotten first.
++    std::fs::remove_file(shard.store_dir().join(LAST_SWEEP_FILE)).unwrap();
+     let shard_store = Store::open(&shard).unwrap();
+     let shard_lock = stale_gc_key_lock(&shard);
+     let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
+@@ -3569,6 +3571,7 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+ 
+     // A held shard whose volume went away during the pause (its index gone)
+     // is not opened again, which would create the store on the mount point.
++    std::fs::remove_file(shard.store_dir().join(LAST_SWEEP_FILE)).unwrap();
+     stale_gc_key_lock(&shard);
+     let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
+     drop(shard_store);
+@@ -3590,6 +3593,40 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+     );
+ }
+ 
++/// The store says when it was last swept, so a second daemon over it sweeps
++/// nothing; without that time (no sweep ended), with an old one, or with a
++/// size sweep due, it does.
++#[test]
++fn a_store_is_swept_once_per_interval_whichever_daemon_asks() {
++    let dir = tempfile::tempdir().unwrap();
++    let config = test_config(&dir.path().join("main"));
++    let stamp = config.store_dir().join(LAST_SWEEP_FILE);
++    let first = Daemon::new(config.clone());
++    let second = Daemon::new(config.clone());
++
++    let lock = stale_gc_key_lock(&config);
++    assert!(first.periodic_gc(None).is_empty());
++    assert!(!lock.exists(), "the first daemon swept");
++
++    let lock = stale_gc_key_lock(&config);
++    assert!(second.periodic_gc(None).is_empty());
++    assert!(lock.exists(), "the second daemon found the store swept");
++
++    for forgotten in [None, Some("0"), Some("18000000000"), Some("half a wri")] {
++        match forgotten {
++            None => std::fs::remove_file(&stamp).unwrap(),
++            Some(text) => std::fs::write(&stamp, text).unwrap(),
++        }
++        let lock = stale_gc_key_lock(&config);
++        assert!(second.periodic_gc(None).is_empty());
++        assert!(!lock.exists(), "swept again after {forgotten:?}");
++    }
++
++    let now = std::time::SystemTime::now();
++    assert!(periodic_sweep_done(&config, now));
++    assert!(!periodic_sweep_done(&config, now + PERIODIC_GC_MIN_GAP));
++}
++
+ #[test]
+ fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -3613,6 +3650,7 @@ fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
+ 
+     let store = Store::open(&daemon.config).unwrap();
+     let _lock = store.try_gc_lock().unwrap().unwrap();
++    std::fs::remove_file(daemon.config.store_dir().join(LAST_SWEEP_FILE)).unwrap();
+     assert_eq!(
+         daemon.periodic_gc(None).as_slice(),
+         std::slice::from_ref(&daemon.config.cache_dir)
+-- 
+2.56.1
+

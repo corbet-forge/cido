@@ -1,0 +1,268 @@
+From afb5a353751b027b07de0b03c3bd84784b1fac6f Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:44:50 +0100
+Subject: [PATCH 4/5] gc: read the index and walk the blobs before taking
+ gc.lock
+
+A sweep held gc.lock while it read through the index for legacy entries and
+walked every blob file for orphans, and publishing an upload intent waits for
+that lock. Both now run before the lock: each backfill update checks its row
+again, and the orphan and staging sweeps already guard their own removals.
+The backfills only rank entries for removal, so a sweep that may remove none
+(under the trigger, no age limit, not asked for) does not run them at all.
+---
+ crates/kache-store/src/store.rs |   3 +-
+ src/daemon.rs                   | 129 ++++++++++++++++++++------------
+ src/daemon/tests.rs             |  49 ++++++++++++
+ 3 files changed, 131 insertions(+), 50 deletions(-)
+
+diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
+index cd1b875..412d157 100644
+--- a/crates/kache-store/src/store.rs
++++ b/crates/kache-store/src/store.rs
+@@ -6674,7 +6674,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+             {
+                 let content_hash = compute_content_hash(&meta.files);
+                 self.db.execute(
+-                    "UPDATE entries SET content_hash = ?1 WHERE cache_key = ?2",
++                    "UPDATE entries SET content_hash = ?1
++                     WHERE cache_key = ?2 AND content_hash IS NULL",
+                     params![content_hash, key],
+                 )?;
+                 updated += 1;
+diff --git a/src/daemon.rs b/src/daemon.rs
+index cc82c17..e885e08 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -2471,6 +2471,77 @@ const PERIODIC_GC_RETRIES: u32 = 6;
+ /// daemon that swept finds its own next tick due.
+ const PERIODIC_GC_MIN_GAP: Duration = Duration::from_secs(5 * 3600);
+ 
++/// Whether this sweep may remove entries: asked for, by age, or by size. The
++/// index is only read through for what ranks entries for removal when it may.
++fn reclaim_due(config: &Config, size: u64, policy: GcPolicy, driver: GcDriver) -> bool {
++    driver == GcDriver::Requested
++        || !matches!(policy, GcPolicy::Automatic { max_age_hours: 0 })
++        || crate::wrapper::auto_gc_sweep_due(config, size)
++}
++
++/// The part of a sweep that runs without `gc.lock`: filling in what older
++/// entries lack for ranking, each update checking its row again, and the
++/// orphan and staging sweeps, which guard their removals themselves. Returns
++/// what the orphan sweep removed.
++fn scan_without_gc_lock(
++    config: &Config,
++    store: &Store,
++    policy: GcPolicy,
++    driver: GcDriver,
++) -> Result<crate::store::OrphanSweepStats> {
++    if reclaim_due(config, store.physical_size()?, policy, driver) {
++        // Backfill content_hash for legacy entries
++        let backfilled = store.backfill_content_hashes().unwrap_or(0);
++        if backfilled > 0 {
++            tracing::info!("backfilled {backfilled} content hashes");
++        }
++
++        // Backfill rebuild cost for entries written before it was
++        // indexed (#594), so a value-aware policy has data to work with.
++        let costs = store.backfill_compile_times().unwrap_or(0);
++        if costs > 0 {
++            tracing::info!("backfilled {costs} compile times");
++        }
++
++        // Backfill entry→blob rows for entries written before the
++        // table existed (#608), so eviction can rank on the bytes an
++        // entry would actually free.
++        let mapped = store.backfill_entry_blobs().unwrap_or(0);
++        if mapped > 0 {
++            tracing::info!("backfilled {mapped} entry blob maps");
++        }
++    } else {
++        tracing::debug!("gc: nothing may be removed, the index is not read through");
++    }
++
++    // Reclaim orphaned blob files (crash mid-put, or a meta-less
++    // remove_entry that couldn't decrement refcounts). The grace
++    // leaves blobs a concurrent build is materializing untouched; they
++    // get reclaimed on a later pass once settled.
++    let orphan_stats = store
++        .sweep_orphan_blobs(ORPHAN_BLOB_GRACE)
++        .unwrap_or_default();
++    // Same grace for put-phase staging snapshots abandoned by a
++    // crash between staging and publish (review finding #3).
++    let staging_stats = store.sweep_stale_staging(crate::store::STAGING_SWEEP_GRACE);
++    if staging_stats.removed > 0 {
++        tracing::info!(
++            "swept {} stale staging files ({})",
++            staging_stats.removed,
++            crate::report::format_bytes(staging_stats.bytes_reclaimed)
++        );
++    }
++    if orphan_stats.removed > 0 {
++        tracing::info!(
++            "swept {} of {} blobs as orphans ({} reclaimed)",
++            orphan_stats.removed,
++            orphan_stats.scanned,
++            crate::report::format_bytes(orphan_stats.bytes_reclaimed)
++        );
++    }
++    Ok(orphan_stats)
++}
++
+ /// The file in a store's directory holding the unix time, in seconds, its
+ /// last periodic sweep ended.
+ const LAST_SWEEP_FILE: &str = "gc.swept";
+@@ -6949,6 +7020,14 @@ impl Daemon {
+         // so daemon lookups and uploads can still reach the main Store mutex.
+         // SQLite and gc.lock continue to serialize the actual writes.
+         let gc_store = Store::open(config)?;
++        // A periodic sweep that would be skipped below reads nothing first.
++        if driver == GcDriver::Periodic && gc_store.try_gc_lock()?.is_none() {
++            tracing::info!("gc.lock held by another GC; skipping this run");
++            return Ok(GcRunReport::skipped(mode));
++        }
++        // Publishing an upload waits for gc.lock, so what needs no lock is
++        // done before it is taken.
++        let orphan_stats = scan_without_gc_lock(config, &gc_store, policy, driver)?;
+         let _gc_lock = match driver {
+             GcDriver::Requested => gc_store.acquire_gc_lock()?,
+             GcDriver::Periodic => match gc_store.try_gc_lock()? {
+@@ -6959,30 +7038,9 @@ impl Daemon {
+                 }
+             },
+         };
+-        let (dedup_stats, evict_stats, age_evict_stats, incremental_cleaned, orphan_stats) =
++        let (dedup_stats, evict_stats, age_evict_stats, incremental_cleaned) =
+             (|| -> Result<_> {
+                 let store = &gc_store;
+-                // Backfill content_hash for legacy entries
+-                let backfilled = store.backfill_content_hashes().unwrap_or(0);
+-                if backfilled > 0 {
+-                    tracing::info!("backfilled {backfilled} content hashes");
+-                }
+-
+-                // Backfill rebuild cost for entries written before it was
+-                // indexed (#594), so a value-aware policy has data to work with.
+-                let costs = store.backfill_compile_times().unwrap_or(0);
+-                if costs > 0 {
+-                    tracing::info!("backfilled {costs} compile times");
+-                }
+-
+-                // Backfill entry→blob rows for entries written before the
+-                // table existed (#608), so eviction can rank on the bytes an
+-                // entry would actually free.
+-                let mapped = store.backfill_entry_blobs().unwrap_or(0);
+-                if mapped > 0 {
+-                    tracing::info!("backfilled {mapped} entry blob maps");
+-                }
+-
+                 match store.file_hash_cache().prune_cc_preprocess_memos() {
+                     Ok((memos, inputs)) => tracing::debug!(memos, inputs, "gc: pruned C/C++ memos"),
+                     Err(error) => tracing::warn!("gc: C/C++ memo pruning failed: {error}"),
+@@ -7075,42 +7133,15 @@ impl Daemon {
+                     0
+                 };
+ 
+-                // Reclaim orphaned blob files (crash mid-put, or a meta-less
+-                // remove_entry that couldn't decrement refcounts). The grace
+-                // leaves blobs a concurrent build is materializing untouched; they
+-                // get reclaimed on a later pass once settled.
+-                let orphan_stats = store
+-                    .sweep_orphan_blobs(ORPHAN_BLOB_GRACE)
+-                    .unwrap_or_default();
+-                // Same grace for put-phase staging snapshots abandoned by a
+-                // crash between staging and publish (review finding #3).
+-                let staging_stats = store.sweep_stale_staging(crate::store::STAGING_SWEEP_GRACE);
+                 let trash_removed = store.sweep_evicted_trash();
+                 if trash_removed > 0 {
+                     tracing::info!("removed {trash_removed} items left in the eviction trash");
+                 }
+-                if staging_stats.removed > 0 {
+-                    tracing::info!(
+-                        "swept {} stale staging files ({})",
+-                        staging_stats.removed,
+-                        crate::report::format_bytes(staging_stats.bytes_reclaimed)
+-                    );
+-                }
+-                if orphan_stats.removed > 0 {
+-                    tracing::info!(
+-                        "swept {} of {} blobs as orphans ({} reclaimed)",
+-                        orphan_stats.removed,
+-                        orphan_stats.scanned,
+-                        crate::report::format_bytes(orphan_stats.bytes_reclaimed)
+-                    );
+-                }
+-
+                 Ok((
+                     dedup_stats,
+                     evict_stats,
+                     age_evict_stats,
+                     incremental_cleaned,
+-                    orphan_stats,
+                 ))
+             })()?;
+ 
+diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
+index b34789c..352506b 100644
+--- a/src/daemon/tests.rs
++++ b/src/daemon/tests.rs
+@@ -3627,6 +3627,55 @@ fn a_store_is_swept_once_per_interval_whichever_daemon_asks() {
+     assert!(!periodic_sweep_done(&config, now + PERIODIC_GC_MIN_GAP));
+ }
+ 
++/// Publishing an upload waits for `gc.lock`, so the reading part of a sweep
++/// finishes while somebody else holds it.
++#[test]
++fn the_reading_part_of_a_sweep_needs_no_gc_lock() {
++    let dir = tempfile::tempdir().unwrap();
++    let config = test_config(&dir.path().join("main"));
++    let store = Store::open(&config).unwrap();
++    let orphans: Vec<PathBuf> = (0..3000_u32)
++        .map(|n| {
++            let hash = blake3::hash(&n.to_le_bytes()).to_hex().to_string();
++            let path = config
++                .store_dir()
++                .join("blobs")
++                .join(&hash[..2])
++                .join(&hash);
++            fs::create_dir_all(path.parent().unwrap()).unwrap();
++            fs::write(&path, n.to_le_bytes()).unwrap();
++            fs::File::options()
++                .write(true)
++                .open(&path)
++                .unwrap()
++                .set_modified(SystemTime::now() - Duration::from_secs(172_800))
++                .unwrap();
++            path
++        })
++        .collect();
++    let _held = store.try_gc_lock().unwrap().expect("gc lock");
++
++    let policy = GcPolicy::Automatic { max_age_hours: 0 };
++    let swept = scan_without_gc_lock(&config, &store, policy, GcDriver::Periodic).unwrap();
++    assert_eq!(swept.removed, orphans.len());
++    assert!(orphans.iter().all(|path| !path.exists()));
++}
++
++#[test]
++fn entries_are_ranked_only_when_a_sweep_may_remove_some() {
++    let dir = tempfile::tempdir().unwrap();
++    let mut config = test_config(&dir.path().join("main"));
++    config.max_size = 1000;
++    let quiet = GcPolicy::Automatic { max_age_hours: 0 };
++    assert!(!reclaim_due(&config, 10, quiet, GcDriver::Periodic));
++    assert!(reclaim_due(&config, 2000, quiet, GcDriver::Periodic));
++    assert!(reclaim_due(&config, 10, quiet, GcDriver::Requested));
++    let aged = GcPolicy::Automatic { max_age_hours: 1 };
++    assert!(reclaim_due(&config, 10, aged, GcDriver::Periodic));
++    let asked = GcPolicy::ExplicitAge { hours: 1 };
++    assert!(reclaim_due(&config, 10, asked, GcDriver::Periodic));
++}
++
+ #[test]
+ fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
+     let dir = tempfile::tempdir().unwrap();
+-- 
+2.56.1
+

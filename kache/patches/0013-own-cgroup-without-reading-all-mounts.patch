@@ -1,0 +1,190 @@
+From 04e3faffa85d2e7f880bed6314d3c45f3eab94c9 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:03:51 +0100
+Subject: [PATCH 1/5] linux: find the own cgroup without reading all mounts
+
+Every client read the whole of /proc/self/mountinfo at its start, only to find
+its own cgroup's memory.pressure. That read holds the kernel's mount lock,
+which every mount, sandbox start and unit start needs; with many mounts and
+many clients they queued behind it. On a pure cgroup-v2 system (the single 0::
+line) the cgroup is now taken at its own path under /sys/fs/cgroup when its
+memory.pressure can be read there; cgroup v1 and sandboxes with another view
+still go through mountinfo. The ZFS pool lookup of a clone across datasets
+reads the mounts once for both datasets instead of once for each.
+---
+ crates/kache-fs/src/xdev.rs | 11 +++--
+ src/scheduler.rs            | 97 ++++++++++++++++++++++++++++++++++++-
+ src/scheduler/pressure.rs   |  3 +-
+ 3 files changed, 105 insertions(+), 6 deletions(-)
+
+diff --git a/crates/kache-fs/src/xdev.rs b/crates/kache-fs/src/xdev.rs
+index 8219166..a347ff1 100644
+--- a/crates/kache-fs/src/xdev.rs
++++ b/crates/kache-fs/src/xdev.rs
+@@ -148,7 +148,10 @@ impl Detect for System {
+         let (Some(a), Some(b)) = (zfs_identity(src), zfs_identity(dst)) else {
+             return false;
+         };
+-        bclone_enabled() && pools_match(&POOLS, a, b, &mountinfo_pool)
++        // Reading the mounts holds the kernel's mount lock: once for both
++        // datasets, and only when one of them is new to this process.
++        let mounts = std::cell::OnceCell::new();
++        bclone_enabled() && pools_match(&POOLS, a, b, &|id| mountinfo_pool(&mounts, id))
+     }
+ 
+     fn confirm(&self, _src: &File, dst: &File) -> bool {
+@@ -203,9 +206,9 @@ pub(crate) fn pools_match(
+     }
+ }
+ 
+-fn mountinfo_pool(id: ZfsIdentity) -> Option<String> {
+-    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+-    zfs_pool_of(&mounts, split_dev(id.dev))
++fn mountinfo_pool(mounts: &std::cell::OnceCell<Option<String>>, id: ZfsIdentity) -> Option<String> {
++    let mounts = mounts.get_or_init(|| std::fs::read_to_string("/proc/self/mountinfo").ok());
++    zfs_pool_of(mounts.as_deref()?, split_dev(id.dev))
+ }
+ 
+ fn bclone_enabled() -> bool {
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index 7153a24..9c626b1 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -2034,8 +2034,9 @@ impl ResourceSnapshot {
+     pub(crate) fn discover() -> Self {
+         #[cfg(target_os = "linux")]
+         {
+-            Self::from_domain(ResourceDomain::from_files(
++            Self::from_domain(ResourceDomain::locate(
+                 Path::new("/proc/self/cgroup"),
++                Path::new("/sys/fs/cgroup"),
+                 Path::new("/proc/self/mountinfo"),
+             ))
+         }
+@@ -2123,6 +2124,43 @@ impl ResourceDomain {
+         Self::from_proc_text(&cgroup, &mountinfo)
+     }
+ 
++    /// The domain of the process `cgroup_file` describes.
++    ///
++    /// Reading `mountinfo` holds the kernel's mount lock, which every mount,
++    /// sandbox start and unit start needs, and every client would read all of
++    /// it at its start. On a pure cgroup-v2 system (the single `0::` line)
++    /// the cgroup is at its own path under `mount`, so that is taken whenever
++    /// its `memory.pressure` can be read there. Cgroup v1, or a sandbox with
++    /// another view, still goes through `mountinfo`.
++    #[cfg(any(test, target_os = "linux"))]
++    pub(crate) fn locate(cgroup_file: &Path, mount: &Path, mountinfo_file: &Path) -> Option<Self> {
++        let cgroup = fs::read_to_string(cgroup_file).ok()?;
++        Self::at_own_path(&cgroup, mount).or_else(|| {
++            tracing::debug!(
++                "cgroup not at its own path under {}, reading the mounts",
++                mount.display()
++            );
++            Self::from_files(cgroup_file, mountinfo_file)
++        })
++    }
++
++    #[cfg(any(test, target_os = "linux"))]
++    fn at_own_path(cgroup: &str, mount: &Path) -> Option<Self> {
++        let mut lines = cgroup.lines();
++        let line = lines.next()?;
++        if lines.next().is_some() || !line.starts_with("0::") {
++            return None;
++        }
++        let relative = parse_cgroup_v2_path(line)?;
++        let current = cgroup_path(Path::new("/"), mount, &relative)?;
++        fs::read(current.join("memory.pressure")).ok()?;
++        Some(Self {
++            mount_point: mount.to_path_buf(),
++            current,
++            ancestor_limits_complete: true,
++        })
++    }
++
+     /// Construct a domain from proc-style contents.
+     #[cfg(any(test, target_os = "linux"))]
+     pub(crate) fn from_proc_text(cgroup: &str, mountinfo: &str) -> Option<Self> {
+@@ -3297,6 +3335,63 @@ mod tests {
+         assert_eq!(decode_mountinfo_field(r"/bad\xyz"), None);
+     }
+ 
++    /// A cgroup file, a cgroup mount with `memory.pressure` in `job`, and
++    /// mounts that place the same cgroup below `elsewhere`.
++    #[cfg(unix)]
++    fn located(cgroup: &str, pressure: bool) -> (tempfile::TempDir, Option<ResourceDomain>) {
++        let dir = temp_cache();
++        let cgroup_file = dir.path().join("self-cgroup");
++        let mountinfo_file = dir.path().join("mountinfo");
++        let mount = dir.path().join("cgroup");
++        fs::create_dir_all(mount.join("slice/job")).unwrap();
++        if pressure {
++            fs::write(mount.join("slice/job/memory.pressure"), "some avg10=0.00\n").unwrap();
++        }
++        fs::write(&cgroup_file, cgroup).unwrap();
++        fs::write(
++            &mountinfo_file,
++            format!(
++                "1 2 0:1 / {}/elsewhere rw - cgroup2 cgroup rw\n",
++                dir.path().display()
++            ),
++        )
++        .unwrap();
++        let domain = ResourceDomain::locate(&cgroup_file, &mount, &mountinfo_file);
++        (dir, domain)
++    }
++
++    /// The mounts name another place, so a domain at the cgroup's own path
++    /// was found without reading them.
++    #[cfg(unix)]
++    #[test]
++    fn a_pure_v2_cgroup_is_found_without_the_mounts() {
++        let (dir, domain) = located("0::/slice/job\n", true);
++        assert_eq!(
++            domain.unwrap().current_path(),
++            dir.path().join("cgroup/slice/job")
++        );
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn a_cgroup_without_pressure_at_its_path_is_looked_up_in_the_mounts() {
++        let (dir, domain) = located("0::/slice/job\n", false);
++        assert_eq!(
++            domain.unwrap().current_path(),
++            dir.path().join("elsewhere/slice/job")
++        );
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn a_cgroup_file_with_v1_lines_is_looked_up_in_the_mounts() {
++        let (dir, domain) = located("4:memory:/slice/job\n0::/slice/job\n", true);
++        assert_eq!(
++            domain.unwrap().current_path(),
++            dir.path().join("elsewhere/slice/job")
++        );
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn resource_domain_resolves_mount_root_and_injected_files() {
+diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
+index d26f6fd..7d750f3 100644
+--- a/src/scheduler/pressure.rs
++++ b/src/scheduler/pressure.rs
+@@ -352,8 +352,9 @@ fn read_level() -> Level {
+     use std::sync::OnceLock;
+     static CGROUP: OnceLock<Option<PathBuf>> = OnceLock::new();
+     let cgroup = CGROUP.get_or_init(|| {
+-        super::ResourceDomain::from_files(
++        super::ResourceDomain::locate(
+             Path::new("/proc/self/cgroup"),
++            Path::new("/sys/fs/cgroup"),
+             Path::new("/proc/self/mountinfo"),
+         )
+         .map(|domain| domain.current.join("memory.pressure"))
+-- 
+2.56.1
+

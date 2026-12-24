@@ -1,0 +1,153 @@
+From 192d95fb294918fa626cf915b63eea98726d2aae Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:24:11 +0100
+Subject: [PATCH 2/5] prestage: prune without a lock for every state it keeps
+
+The daemon's clean-up opened, locked and unlocked one lock file for every
+publication state in prestage/, tens of thousands in a busy store, to find
+that almost none was to be removed; on such a store that took minutes, and it
+ran while gc.lock was held. A state is now looked at without its lock first:
+kept when it is younger than the record lifetime and its target directory is
+there, which one state of the directory shows for all of them. The lock is
+taken only for a state that looks removable, and the question is asked again
+under it. An unreadable state in a present target now stays until it expires.
+---
+ src/prestage.rs | 88 ++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 73 insertions(+), 15 deletions(-)
+
+diff --git a/src/prestage.rs b/src/prestage.rs
+index f8ed156..8ebe929 100644
+--- a/src/prestage.rs
++++ b/src/prestage.rs
+@@ -682,6 +682,20 @@ fn sweep_stale(directory: &Path, now: SystemTime) {
+     }
+ }
+ 
++/// Whether the state at `state` names no present target directory whose
++/// records are in `records`; an unreadable state names none.
++fn activity_gone(cache_dir: &Path, records: &Path, state: &Path) -> bool {
++    activity_at(state).ok().flatten().is_none_or(|activity| {
++        let dest = match &activity {
++            Activity::Pending { record, .. } => &record.dest,
++            Activity::Completed { dest, .. } => dest,
++        };
++        !dest
++            .ancestors()
++            .any(|ancestor| records_dir(cache_dir, ancestor) == records && ancestor.is_dir())
++    })
++}
++
+ /// Drop records no build rewrote within [`RECORD_TTL`] or whose target
+ /// directory is gone, and `latest` pointers to missing target directories.
+ /// Called from the daemon's GC; returns how many files it removed.
+@@ -722,6 +736,13 @@ pub(crate) fn prune(cache_dir: &Path, now: SystemTime) -> usize {
+         }
+         // A target borrowing predictions can have no records of its own.
+         // Expire its handshake data under the same publication lock.
++        //
++        // A directory holds the states of one target, tens of thousands in a
++        // busy store, nearly all of them to be kept. So the lock is taken only
++        // for a state that looks removable without it: expired by its age, or
++        // of a target no state has yet been seen to name as present.
++        let mut target_present = false;
++        let mut locked = 0_usize;
+         if let Ok(states) = std::fs::read_dir(&path) {
+             for state in states.flatten().filter(|entry| {
+                 entry
+@@ -730,6 +751,18 @@ pub(crate) fn prune(cache_dir: &Path, now: SystemTime) -> usize {
+                     .starts_with(ACTIVITY_PREFIX)
+                     && entry.path().extension().is_none()
+             }) {
++                let expired = || {
++                    std::fs::metadata(state.path())
++                        .is_ok_and(|metadata| older_than(&metadata, RECORD_TTL, now))
++                };
++                if !expired() {
++                    target_present =
++                        target_present || !activity_gone(cache_dir, &path, &state.path());
++                    if target_present {
++                        continue;
++                    }
++                }
++                // Both are asked again under the lock.
+                 let Ok(lock) = std::fs::OpenOptions::new()
+                     .create(true)
+                     .truncate(false)
+@@ -741,26 +774,17 @@ pub(crate) fn prune(cache_dir: &Path, now: SystemTime) -> usize {
+                 if lock.try_lock().is_err() {
+                     continue;
+                 }
+-                let gone = activity_at(&state.path())
+-                    .ok()
+-                    .flatten()
+-                    .is_none_or(|activity| {
+-                        let dest = match &activity {
+-                            Activity::Pending { record, .. } => &record.dest,
+-                            Activity::Completed { dest, .. } => dest,
+-                        };
+-                        !dest.ancestors().any(|ancestor| {
+-                            records_dir(cache_dir, ancestor) == path && ancestor.is_dir()
+-                        })
+-                    });
+-                let expired = std::fs::metadata(state.path())
+-                    .is_ok_and(|metadata| older_than(&metadata, RECORD_TTL, now));
+-                if (gone || expired) && std::fs::remove_file(state.path()).is_ok() {
++                locked += 1;
++                let remove = activity_gone(cache_dir, &path, &state.path()) || expired();
++                if remove && std::fs::remove_file(state.path()).is_ok() {
+                     removed += 1;
+                 }
+                 let _ = lock.unlock();
+             }
+         }
++        if locked > 0 {
++            tracing::debug!(locked, "prestage: states looked at under their lock");
++        }
+         if read_records(&path).is_empty() {
+             // Never unlink coordination files: a wrapper may have opened a
+             // lock but not written its first state yet. Recreating the same
+@@ -1290,6 +1314,40 @@ mod tests {
+         assert_eq!(prune(&cache, expired), 0, "a second sweep removes nothing");
+     }
+ 
++    /// A lock file is created by whoever takes the lock, so a state without
++    /// one afterwards was never locked.
++    #[test]
++    fn pruning_takes_no_lock_for_states_it_keeps() {
++        let dir = tempfile::tempdir().unwrap();
++        let cache = dir.path().join("cache");
++        let target = target(dir.path(), "a");
++        let records = records_dir(&cache, &target);
++        std::fs::create_dir_all(&records).unwrap();
++        let states: Vec<PathBuf> = (0..3000)
++            .map(|n| {
++                let path = records.join(format!("{ACTIVITY_PREFIX}{n:016x}"));
++                let state = Activity::Completed {
++                    dest: target.join(format!("debug/deps/dep-{n}")),
++                    generation: None,
++                };
++                std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
++                path
++            })
++            .collect();
++        let at = changed_at(&std::fs::metadata(&states[0]).unwrap()).unwrap();
++
++        assert_eq!(prune(&cache, at), 0);
++        assert!(
++            states
++                .iter()
++                .all(|path| path.is_file() && !path.with_extension("lock").exists())
++        );
++
++        let expired = at + RECORD_TTL + Duration::from_secs(60);
++        assert_eq!(prune(&cache, expired), states.len());
++        assert!(states.iter().all(|path| !path.exists()));
++    }
++
+     #[test]
+     fn pruning_removes_a_fresh_activity_after_its_target_disappears() {
+         let dir = tempfile::tempdir().unwrap();
+-- 
+2.56.1
+
