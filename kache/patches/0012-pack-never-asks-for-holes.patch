@@ -1,0 +1,165 @@
+From d9d8af3ad41c8408faeb45b195835ca7359d4aa6 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:23:03 +0100
+Subject: [PATCH] remote: pack files as they are, without asking for holes
+
+tar::Builder asks the file system for holes by default (lseek SEEK_HOLE and
+SEEK_DATA) for every file it appends by path. ZFS answers that for a file
+written moments ago only after its transaction group is on disk, so packing a
+just stored entry for upload waited seconds at every object. Store files have
+no holes worth keeping and zstd compresses zeros anyway. For files without
+holes the pack is byte for byte the same.
+
+Tests: a file with a hole is packed as an ordinary member; the pack of dense
+files equals the one the hole-asking builder writes.
+---
+ src/remote_layout.rs | 119 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 117 insertions(+), 2 deletions(-)
+
+diff --git a/src/remote_layout.rs b/src/remote_layout.rs
+index 461c40b..bb5a14d 100644
+--- a/src/remote_layout.rs
++++ b/src/remote_layout.rs
+@@ -635,17 +635,32 @@ fn create_entry_pack_zstd_with_limit(
+     let encoder =
+         zstd::stream::Encoder::new(output, compression_level).context("creating zstd encoder")?;
+     let mut archive = tar::Builder::new(encoder);
++    // Read every file as it is. tar's default asks the filesystem for holes
++    // (lseek SEEK_HOLE/SEEK_DATA), and ZFS answers that for a file written
++    // moments ago only once its transaction group is on disk: seconds per
++    // object. Store files have no holes to keep, and zstd packs zeros anyway.
++    archive.sparse(false);
+ 
+     let meta_path = entry_dir.join("meta.json");
+     archive
+         .append_path_with_name(&meta_path, "meta.json")
+-        .with_context(|| format!("adding {} to v3 pack", meta_path.display()))?;
++        .with_context(|| {
++            format!(
++                "adding {} to v3 pack (dense, no hole query)",
++                meta_path.display()
++            )
++        })?;
+ 
+     for cached_file in &meta.files {
+         let path = blob_path(blobs_dir, &cached_file.hash);
+         archive
+             .append_path_with_name(&path, &cached_file.name)
+-            .with_context(|| format!("adding {} to v3 pack", path.display()))?;
++            .with_context(|| {
++                format!(
++                    "adding {} to v3 pack (dense, no hole query)",
++                    path.display()
++                )
++            })?;
+     }
+ 
+     let encoder = archive.into_inner().context("finishing v3 tar archive")?;
+@@ -1238,6 +1253,106 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// An entry directory and blob store holding one artifact written by `write`.
++    fn one_artifact_entry(tmp: &Path, write: impl FnOnce(&mut std::fs::File)) -> EntryMeta {
++        let entry_dir = tmp.join("entry");
++        std::fs::create_dir_all(&entry_dir).unwrap();
++        let scratch = tmp.join("artifact");
++        write(&mut std::fs::File::create(&scratch).unwrap());
++        let contents = std::fs::read(&scratch).unwrap();
++        let hash = blake3::hash(&contents).to_hex().to_string();
++        let path = blob_path(&tmp.join("blobs"), &hash);
++        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++        // The file itself moves: a copy would not keep its holes.
++        std::fs::rename(&scratch, &path).unwrap();
++        let meta = EntryMeta {
++            cache_key: blake3::hash(b"one-artifact").to_hex().to_string(),
++            key_schema: crate::cache_key::CACHE_KEY_VERSION,
++            rustc_version: None,
++            crate_name: "one".to_string(),
++            crate_types: vec!["lib".to_string()],
++            files: vec![CachedFile {
++                name: "libone.rlib".to_string(),
++                size: contents.len() as u64,
++                hash,
++                executable: false,
++            }],
++            stdout: String::new(),
++            stderr: String::new(),
++            features: Vec::new(),
++            target: "x86_64-unknown-linux-gnu".to_string(),
++            profile: "debug".to_string(),
++            compile_time_ms: 1,
++            emit_kinds: vec!["link".to_string()],
++        };
++        std::fs::write(
++            entry_dir.join("meta.json"),
++            serde_json::to_vec(&meta).unwrap(),
++        )
++        .unwrap();
++        meta
++    }
++
++    /// A builder that asks for holes would store this artifact as a sparse
++    /// member; reading it as it is gives an ordinary one.
++    #[test]
++    fn v3_pack_never_asks_for_holes() {
++        use std::io::{Seek, SeekFrom, Write};
++        let tmp = tempfile::tempdir().unwrap();
++        let meta = one_artifact_entry(tmp.path(), |file| {
++            file.write_all(&[1; 4096]).unwrap();
++            file.seek(SeekFrom::Start(4 << 20)).unwrap();
++            file.write_all(&[2; 4096]).unwrap();
++        });
++        let packed = create_entry_pack_zstd(
++            &tmp.path().join("entry"),
++            &tmp.path().join("blobs"),
++            &meta,
++            1,
++        )
++        .unwrap();
++        let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(&packed)).unwrap();
++        for member in tar::Archive::new(decoder).entries().unwrap() {
++            let member = member.unwrap();
++            assert_eq!(member.header().entry_type(), tar::EntryType::Regular);
++        }
++        let decoder = zstd::stream::Decoder::new(std::io::Cursor::new(&packed)).unwrap();
++        let restored = tmp.path().join("restored");
++        extract_entry_pack(decoder, &restored).unwrap();
++        assert_eq!(
++            blake3::hash(&std::fs::read(restored.join("libone.rlib")).unwrap())
++                .to_hex()
++                .to_string(),
++            meta.files[0].hash
++        );
++    }
++
++    /// For files without holes the object is byte for byte the one the
++    /// hole-asking builder wrote, so existing and new objects are alike.
++    #[test]
++    fn v3_pack_of_dense_files_is_unchanged() {
++        use std::io::Write;
++        let tmp = tempfile::tempdir().unwrap();
++        let meta = one_artifact_entry(tmp.path(), |file| {
++            let bytes: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
++            file.write_all(&bytes).unwrap();
++        });
++        let entry_dir = tmp.path().join("entry");
++        let blobs_dir = tmp.path().join("blobs");
++        let packed = create_entry_pack_zstd(&entry_dir, &blobs_dir, &meta, 1).unwrap();
++
++        let encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
++        let mut asking = tar::Builder::new(encoder);
++        asking
++            .append_path_with_name(entry_dir.join("meta.json"), "meta.json")
++            .unwrap();
++        asking
++            .append_path_with_name(blob_path(&blobs_dir, &meta.files[0].hash), "libone.rlib")
++            .unwrap();
++        let before = asking.into_inner().unwrap().finish().unwrap();
++        assert_eq!(packed, before);
++    }
++
+     #[test]
+     fn v3_pack_roundtrip_restores_meta_and_files() {
+         let tmp = tempfile::tempdir().unwrap();
