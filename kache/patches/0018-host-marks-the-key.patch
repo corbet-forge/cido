@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:55:35 +0100
+Subject: [PATCH] key: every host but x86_64 Linux marks its keys
+
+A native build names no target (this program is built without TARGET, so the
+field reads "unknown") and a host-neutral registry unit drops the compiler's
+host line. Two hosts whose Cargo metadata agreed, x86_64 Linux, AArch64 Linux
+and AArch64 FreeBSD among them, computed one key. A rustc unit now folds the
+wrapped compiler's host, a C, C++ or nvcc unit the platform this program runs
+on. x86_64-unknown-linux-gnu folds nothing, so its keys and the entries already
+stored stay.
+---
+ src/cache_key.rs       | 39 ++++++++++++++++++++++++++++++++++++++
+ src/cache_key/tests.rs | 43 ++++++++++++++++++++++++++++++++++++++++++
+ src/compiler/cc.rs     |  2 ++
+ src/compiler/nvcc.rs   |  1 +
+ 4 files changed, 85 insertions(+)
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index 40fa173..732c3db 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -2218,6 +2218,44 @@ fn hash_rustc_version_for_unit<H: KeyFold>(
+     }
+ }
+ 
++/// The host whose keys carry no host mark: the one every store so far was
++/// filled by, so its keys stay what they were.
++const UNMARKED_HOST: &str = "x86_64-unknown-linux-gnu";
++
++/// The host mark of a rustc unit. The host line is dropped for host-neutral
++/// units and a native build names no target, so without the mark two hosts
++/// whose Cargo metadata agreed would share an entry. The wrapped compiler's
++/// `host:` line decides; a banner without one (clippy) leaves this program's
++/// own platform.
++pub(crate) fn rustc_host_mark(rustc_version: &str) -> Option<String> {
++    match rustc_host_triple(rustc_version) {
++        Some(host) => (host != UNMARKED_HOST).then(|| host.to_string()),
++        None => platform_mark(std::env::consts::ARCH, std::env::consts::OS),
++    }
++}
++
++/// The host mark where no compiler names its host (C, C++, nvcc): the platform
++/// this program runs on. `aarch64-linux` and `aarch64-freebsd` differ; x86_64
++/// Linux has none.
++pub(crate) fn platform_mark(arch: &str, os: &str) -> Option<String> {
++    (arch != "x86_64" || os != "linux").then(|| format!("{arch}-{os}"))
++}
++
++/// Folds [`platform_mark`] of this program into a C, C++ or nvcc key.
++pub(crate) fn fold_platform_mark(hasher: &mut blake3::Hasher) {
++    fold_host_mark(
++        hasher,
++        platform_mark(std::env::consts::ARCH, std::env::consts::OS),
++    );
++}
++
++/// Folds `mark`, when there is one, into a key.
++fn fold_host_mark<H: KeyFold>(hasher: &mut H, mark: Option<String>) {
++    if let Some(mark) = mark {
++        fold_field(hasher, b"host.v1:", mark.as_bytes());
++    }
++}
++
+ /// `(drop host line, fold host_neutral_sources.v2)`. The namespace stays when
+ /// remaps were already applied, even if this key does not drop the host line.
+ pub(crate) fn host_neutral_version_flags(neutral: bool, provisional_remaps: bool) -> (bool, bool) {
+@@ -4212,6 +4250,7 @@ fn compute_key_into(
+         publish_host_neutral_decision(args, remap_set);
+     }
+     hash_rustc_version_for_unit(&mut hasher, &rustc_version, drop_host, namespace);
++    fold_host_mark(&mut hasher, rustc_host_mark(&rustc_version));
+     tracing::trace!(
+         "[key:{}] rustc_version={}",
+         crate_name,
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index 6767d14..a3e34ed 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -25380,3 +25380,46 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
+         blake3::hash(b"firstloose-1bothloose-2trailer")
+     );
+ }
++
++#[test]
++fn only_x86_64_linux_keys_carry_no_host_mark() {
++    let version = |host: &str| format!("rustc 1.99.0\nhost: {host}\n");
++    let key = |mark: Option<String>| {
++        let mut hasher = blake3::Hasher::new();
++        hasher.update(b"unit");
++        fold_host_mark(&mut hasher, mark);
++        hasher.finalize()
++    };
++    let unmarked = blake3::hash(b"unit");
++
++    assert_eq!(
++        key(rustc_host_mark(&version("x86_64-unknown-linux-gnu"))),
++        unmarked
++    );
++    assert_eq!(key(platform_mark("x86_64", "linux")), unmarked);
++
++    let rustc_keys: std::collections::HashSet<_> = [
++        "aarch64-unknown-linux-gnu",
++        "aarch64-unknown-linux-musl",
++        "aarch64-unknown-freebsd",
++        "x86_64-unknown-freebsd",
++        "x86_64-unknown-linux-musl",
++        "aarch64-apple-darwin",
++    ]
++    .iter()
++    .map(|host| key(rustc_host_mark(&version(host))))
++    .chain([unmarked])
++    .collect();
++    assert_eq!(rustc_keys.len(), 7);
++
++    let platform_keys: std::collections::HashSet<_> = [
++        ("aarch64", "linux"),
++        ("aarch64", "freebsd"),
++        ("x86_64", "freebsd"),
++    ]
++    .iter()
++    .map(|(arch, os)| key(platform_mark(arch, os)))
++    .chain([unmarked])
++    .collect();
++    assert_eq!(platform_keys.len(), 4);
++}
+diff --git a/src/compiler/cc.rs b/src/compiler/cc.rs
+index 71c6d09..943a3ed 100644
+--- a/src/compiler/cc.rs
++++ b/src/compiler/cc.rs
+@@ -8686,6 +8686,7 @@ impl CcCompiler {
+     fn cache_key_for_link(&self, parsed: &CcArgs, ctx: &KeyCtx<'_, '_>) -> Result<String> {
+         let mut hasher = blake3::Hasher::new();
+         hasher.update(b"cc_link_key_version:2\n");
++        crate::cache_key::fold_platform_mark(&mut hasher);
+         hasher.update(CC_ARTIFACT_SCHEMA);
+         let program_name = Path::new(&parsed.program)
+             .file_name()
+@@ -9404,6 +9405,7 @@ impl CcCompiler {
+         hasher.update(b"arch:");
+         hasher.update(arch.as_bytes());
+         hasher.update(b"\n");
++        crate::cache_key::fold_platform_mark(&mut hasher);
+         tracing::trace!(
+             target: "kache::cache_key",
+             "[key:{}] arch={}",
+diff --git a/src/compiler/nvcc.rs b/src/compiler/nvcc.rs
+index 28d2d32..daa2ef7 100644
+--- a/src/compiler/nvcc.rs
++++ b/src/compiler/nvcc.rs
+@@ -1186,6 +1186,7 @@ impl Compiler for NvccCompiler {
+         hasher.update(b"nvcc_key_version:");
+         hasher.update(crate::cache_key::CACHE_KEY_VERSION.to_string().as_bytes());
+         hasher.update(b"\n");
++        crate::cache_key::fold_platform_mark(&mut hasher);
+ 
+         // Prefix-map sentinels (the TO set only — the FROM paths are
+         // machine-local). Same checkout at another path normalizes

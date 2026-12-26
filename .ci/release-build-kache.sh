@@ -105,6 +105,7 @@ markers=(
   "periodic GC: swept not long ago"
   "gc: nothing may be removed, the index is not read through"
   "cannot be loaded from this environment"
+  "host.v1:"
 )
 engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
 client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"
