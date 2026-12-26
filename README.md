@@ -10,6 +10,8 @@ keeps them. This letter holds the packages below.
 | Package | Kind | What |
 |---|---|---|
 | [`cellertools`](cellertools/) | program | `cellertools`, one binary with the operational tools around a Celler cache: the cache operations `bootstrap`, `push`, `mirrorpush`, `fleetsync`, `fleetmirror` and the fleet publication subcommands `record`, `foreign-hostname`, `descriptor`, `targets-hosts`, `targets-planes`, `partial`, `push-realized`, `seed`, `pin`, `mirror-request`, `apply-plan`, `queue` (see below) |
+| [`ccch/`](ccch/) | program | `ccch`, the cache edge: an S3 endpoint for build tools that keeps hot copies of one store on local disk, with its wrapper scripts in [`ccch/contrib/`](ccch/contrib/); released as one static program (workflow `release-ccch`, tag `ccch-v<version>`) |
+| [`kache/`](kache/) | third-party release | [kache](https://github.com/kunobi-ninja/kache), the compiler cache, with our patches, released as two static programs (workflow `release-kache`, tag `kache-v<version>`); see [`ccch/README.md`](ccch/README.md#kache-the-compiler-cache-with-our-patches) |
 | [`celler/`](celler/) | third-party release | [Celler](https://github.com/celler-cache/celler) (Apache-2.0), the Nix binary cache server and client, compiled from one pinned upstream commit with our patches and released as two static programs |
 
 ## cellertools: operating a Celler cache

@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# sccache-corbet RUSTC|CC ARGS... : the compile-cache wrapper of the fleet (SC1; configs/cache/ci-cache-profile.json).
+#
+# Why a wrapper: sccache 0.18 fails every compile when its storage check fails at server start ("Server startup failed: cache storage failed to read",
+# tested 2026-11-04). A cache outage, a laptop off the network or a closed front must cost speed, never a build. So:
+#   - the sccache server of this class is already running  -> through sccache (the hot path: one TCP connect and a bounded check, see below);
+#   - else no credential in sight and no explicit SCCACHE_S3_NO_CREDENTIALS=true -> run the compiler directly and start nothing
+#     (an anonymous read-only server would outlive the job and starve credentialed jobs of writes);
+#   - else the cache answers one HEAD within 3 s            -> exec sccache (starts the server);
+#   - else                                                  -> run the compiler directly, and remember "down" for 60 s so the next compile
+#                                                              of the same build does not pay the probe again.
+# The environment (SCCACHE_*) comes from the profile; credentials from AWS_SHARED_CREDENTIALS_FILE or the AWS_* variables; a reader has none and sets
+# SCCACHE_S3_NO_CREDENTIALS=true. A client with no credential in sight (no AWS_SHARED_CREDENTIALS_FILE, no AWS_ACCESS_KEY_ID, no SCCACHE_CORBET_CRED_CMD)
+# and without an explicit SCCACHE_S3_NO_CREDENTIALS=true never starts a server and runs the compiler directly: an anonymous (read-only) server would outlive
+# the job that starts it and starve every credentialed job after it of writes. An already-running server (below) is still used. A machine whose key is not a
+# file at boot (the workstations: sops) names a command in SCCACHE_CORBET_CRED_CMD that prints the
+# path of the credentials file (creating it when missing); it runs once, when the server starts, and the path goes only into the server's environment. If it
+# fails the cache is used read-only. Everything here is read-only apart from the stamp files and that command.
+#
+# A server that is up is not a server that answers. sccache 0.18 runs one task per request; when the compiler's path does not exist in the SERVER's
+# mount namespace (a server started in a sandbox or an old session cannot see a toolchain another session installed), the task panics
+# (server.rs:1250, `expect("Must contain sane data...")`), the connection stays open and the client waits for ever for a reply that never comes
+# (reproduced 2026-12-20: `sccache <path> -vV` slept until killed, the server idle, its queues empty). Cargo asks `rustc -vV` of every build while
+# it holds ~/.cargo/.package-cache, so one such probe stalled every cargo of the host for up to 51 minutes. So, on the hot path:
+#   - a version query (`rustc -vV`, `cc --version`: nothing to cache) gets a deadline, SCCACHE_CORBET_PROBE_TIMEOUT seconds (default 30);
+#   - any other call first asks the same of the compiler once per five minutes (`<compiler> -vV`, `--version` for a C compiler) under the same deadline;
+#   - no answer in time: one message on stderr that names the port, the compiler and the way out, the compiler runs directly (a build is never failed by
+#     the cache), and the pair is remembered as blind for one minute so no further call of it waits.
+set -u
+# sccache hashes every CARGO_* variable the compiler is started with, so a CARGO_TARGET_DIR that differs per repository or slot makes every cross-repository lookup miss (measured
+# 2026-11-06: 0 hits with the variable, a hit without). Cargo already knows its target; rustc does not read the variable. Dropped for the compiler only, so job scripts that read it keep it.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+# sccache refuses EVERY compile, C and C++ included, while CARGO_INCREMENTAL is set ("incremental compilation is prohibited", sccache 0.19, tested 2026-11-12).
+# The CI classes set it for rustc (kache keys; checks/ci-cache-profile.nix), so a build script's cc/c++ through this wrapper failed (ring on the heavy runner).
+# A C or C++ compiler never reads the variable: drop it for them only; a rustc call keeps it.
+case "${1##*/}" in *rustc*) ;; *) unset CARGO_INCREMENTAL ;; esac
+# A machine that must not carry the cache settings in its whole environment (the workstations: other tooling runs its own sccache server there) names a profile
+# file of `export` lines in SCCACHE_CORBET_PROFILE; it is read here, inside this wrapper only, so nothing else inherits it.
+if [ -n "${SCCACHE_CORBET_PROFILE:-}" ] && [ -r "$SCCACHE_CORBET_PROFILE" ]; then set -a; . "$SCCACHE_CORBET_PROFILE"; set +a; fi
+port=${SCCACHE_SERVER_PORT:-4226}
+# The stamp files (blind, seen, down, sandbox) live in a directory only the caller can write: $XDG_RUNTIME_DIR, else a private
+# ${TMPDIR:-/tmp}/sccache-corbet-<uid> created 0700. A directory that is a symlink or is not the caller's is refused, and so is a private
+# directory that group or others can write (it was not made here); the wrapper then keeps no stamps at all (every call pays its own bounded
+# check): a predictable name in a shared /tmp must not let another user plant a stamp or a symlink that `: >` would follow.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  stamps=$XDG_RUNTIME_DIR
+else
+  stamps=${TMPDIR:-/tmp}/sccache-corbet-$(id -u)
+  (umask 077; mkdir -p "$stamps") 2>/dev/null || true
+  [ -z "$(find "$stamps" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ] || stamps=
+fi
+if [ -n "$stamps" ] && { [ ! -d "$stamps" ] || [ -L "$stamps" ] || [ ! -O "$stamps" ] || [ ! -w "$stamps" ]; }; then stamps=; fi
+# stamp NAME: the path of a stamp, empty without a stamp directory. fresh PATH MINUTES: the stamp exists and is younger. touch_stamp PATH.
+stamp() { [ -n "$stamps" ] && printf '%s/sccache-corbet-%s' "$stamps" "$1"; }
+fresh() { [ -n "$1" ] && [ -e "$1" ] && [ -z "$(find "$1" -mmin +"$2" 2>/dev/null)" ]; }
+touch_stamp() { [ -z "$1" ] || : > "$1" 2>/dev/null || true; }
+# with_deadline SECONDS COMMAND...: COMMAND, killed when it has not finished after SECONDS; its status, or 124 when the deadline ended it.
+# Done by the shell itself, not by coreutils `timeout`, which macOS (the build clones) does not have: a watchdog subshell polls once a second,
+# tells this shell by SIGUSR1, then sends TERM and, two seconds later, KILL. The watchdog's output goes to /dev/null so it never holds the
+# caller's pipe open (cargo reads `rustc -vV` until end of file).
+with_deadline() {
+  local d=$1 pid w rc; shift
+  timed_out=0
+  trap 'timed_out=1' USR1
+  "$@" & pid=$!
+  ( i=0
+    while [ "$i" -lt "$d" ]; do sleep 1; kill -0 "$pid" 2>/dev/null || exit 0; i=$((i + 1)); done
+    kill -USR1 $$ 2>/dev/null; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  w=$!
+  wait "$pid"; rc=$?
+  [ "$timed_out" = 1 ] && { wait "$pid" 2>/dev/null || true; }
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true
+  # The trap stays: a SIGUSR1 the watchdog sent just as COMMAND ended must not take the default action (terminate). exec resets it anyway.
+  [ "$timed_out" = 1 ] && return 124
+  return "$rc"
+}
+# via_sccache COMPILER ARGS...: sccache, with the deadlines above. Never returns.
+via_sccache() {
+  local deadline=${SCCACHE_CORBET_PROBE_TIMEOUT:-30} compiler key blind seen flag rc a
+  case "$deadline" in ''|*[!0-9]*|0) deadline=30 ;; esac
+  compiler=$(command -v -- "$1" 2>/dev/null || printf '%s' "$1")
+  key=$(printf '%s %s' "$port" "$compiler" | cksum | cut -d' ' -f1)
+  blind=$(stamp "blind-$key")
+  seen=$(stamp "seen-$key")
+  if fresh "$blind" 1; then exec "$@"; fi
+  local query=1
+  [ "$#" -gt 1 ] || query=0
+  for a in "${@:2}"; do
+    case "$a" in -vV|-V|--version|-dumpversion|-dumpfullversion|-dumpmachine|-print-search-dirs|--print-search-dirs) ;; *) query=0 ;; esac
+  done
+  if [ "$query" = 1 ]; then
+    with_deadline "$deadline" sccache "$@"; rc=$?
+  else
+    if fresh "$seen" 5; then exec sccache "$@"; fi
+    case "${1##*/}" in *rustc*) flag=-vV ;; *) flag=--version ;; esac
+    with_deadline "$deadline" sccache "$1" "$flag" >/dev/null 2>&1; rc=$?
+  fi
+  if [ "$rc" != 124 ]; then
+    [ "$query" = 1 ] && exit "$rc"
+    touch_stamp "$seen"
+    exec sccache "$@"
+  fi
+  printf 'sccache-corbet: the sccache server on port %s gave no answer for %s within %s s; running the compiler directly for 60 s. A server that is up but cannot see the compiler (started in another mount namespace) never replies: stop it with `SCCACHE_SERVER_PORT=%s sccache --stop-server` so the next call starts one here.\n' \
+    "$port" "$compiler" "$deadline" "$port" >&2
+  touch_stamp "$blind"
+  [ -z "$seen" ] || rm -f "$seen"
+  exec "$@"
+}
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then via_sccache "$@"; fi
+# No credential in sight and no explicit anonymous mode: never start a server, run the compiler directly. A read-only server started by a
+# credential-less client would outlive this job and starve every credentialed job after it of writes; a server that is already running
+# (above) is still used, so cached checks keep the credentialed runner's server whenever one is up.
+if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -z "${SCCACHE_CORBET_CRED_CMD:-}" ] && [ "${SCCACHE_S3_NO_CREDENTIALS:-}" != "true" ]; then exec "$@"; fi
+# A caller inside a sandbox never starts the shared server. sccache's server is one process for every caller of the port, and it lives on after the job
+# that started it; one started inside csandbox (bwrap) sees only the paths csandbox binds (a lane, the build caches) and, with bwrap's double fork, outlives
+# the sandbox. Every caller outside whose compiler the narrowed mount namespace hides then waits for ever (2026-12-20, see the section in README.md).
+# Running the compiler here uncached is the safe floor (a sandboxed build is never failed by the cache); a private server on another port cannot be shown to
+# die with the sandbox (csandbox does not unshare the pid namespace, and sccache stops only by SCCACHE_IDLE_TIMEOUT, 600 s by default, or by a request).
+# A server that already answers is still used above: a server outside the sandbox sees every path csandbox binds, because those are same-path binds.
+# CSANDBOX_ACTIVE=1 is what csandbox sets; SCCACHE_CORBET_SANDBOXED=1 names any other sandbox. One stderr line per five minutes, not one per compile.
+if [ "${CSANDBOX_ACTIVE:-}" = 1 ] || [ "${SCCACHE_CORBET_SANDBOXED:-}" = 1 ]; then
+  said=$(stamp "sandbox-$port")
+  if ! fresh "$said" 5; then
+    printf 'sccache-corbet: sandboxed, and no sccache server answers on port %s: compiling uncached. A server started inside a sandbox would see only the sandbox'"'"'s paths and outlive it; start the shared one outside (`SCCACHE_SERVER_PORT=%s sccache --start-server`) and sandboxed builds will use it.\n' "$port" "$port" >&2
+    touch_stamp "$said"
+  fi
+  exec "$@"
+fi
+down=$(stamp "down-$port")
+if fresh "$down" 1; then exec "$@"; fi
+url="${SCCACHE_ENDPOINT:-}/${SCCACHE_BUCKET:-}/.sccache_check"
+if [ -n "${SCCACHE_ENDPOINT:-}" ] && curl -s -o /dev/null --max-time 3 -I "$url"; then
+  [ -z "$down" ] || rm -f "$down"
+  if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${SCCACHE_CORBET_CRED_CMD:-}" ]; then
+    if f=$("$SCCACHE_CORBET_CRED_CMD") && [ -s "$f" ]; then export AWS_SHARED_CREDENTIALS_FILE="$f"; else export SCCACHE_S3_NO_CREDENTIALS=true; fi
+  fi
+  # The server outlives the job that happens to start it, so it must not inherit that job's scratch directory (ccid deletes /tmp/ccid-job-* when the job ends;
+  # the next job's compile then died with "Failed to create temp dir"). Start it here with a stable one; the client keeps its own TMPDIR.
+  # The path must stay short: the server start-up notification is a unix socket in this directory (limit about 100 characters).
+  stable="${XDG_RUNTIME_DIR:-/var/tmp}/sccache-$port"
+  if (umask 077; mkdir -p "$stable") 2>/dev/null && [ ! -L "$stable" ] && [ -O "$stable" ] && [ -w "$stable" ]; then TMPDIR="$stable" sccache --start-server >/dev/null 2>&1 || true; fi
+  exec sccache "$@"
+fi
+touch_stamp "$down"
+exec "$@"

@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "2eb2f43ec4afcebec8f22c8de0c1c99b10150df80126ed01c735a8864ca7fee1",
+  "manifest_sha256": "0f2fb20c599d77917c6024bf82f9aa5379e2500f73be387588306a11fd31762c",
   "jobs": {
     "verify": {
       "job": "verify",
@@ -10,6 +10,9 @@
       "checks": [
         "test",
         "release-hook-syntax",
+        "sccache-corbet",
+        "wasm-pack-seed",
+        "kache-wrappers",
         "portable-paths"
       ],
       "workflow": "ci",

@@ -15,12 +15,26 @@ workspace = true
 
 [checks.release-hook-syntax]
 kind = "commands"
-commands = [["bash", "-n", ".ci/release-build-celler.sh"], ["bash", "-n", ".ci/release-build-cellertools.sh"]]
+commands = [["bash", "-n", ".ci/release-build-celler.sh"], ["bash", "-n", ".ci/release-build-cellertools.sh"], ["bash", "-n", ".ci/release-build-kache.sh"], ["bash", "-n", ".ci/release-build-ccch.sh"]]
+
+# The offline tests of the shell wrappers in ccch/contrib (stub programs and loopback listeners, no cache needed; bash and python3):
+# the compile-cache wrapper, the wasm-pack cache pre-seed wrapper and the kache wrappers.
+[checks.sccache-corbet]
+kind = "commands"
+commands = [["bash", "ccch/contrib/sccache/sccache-corbet.test.sh"]]
+
+[checks.wasm-pack-seed]
+kind = "commands"
+commands = [["bash", "ccch/contrib/wasm-pack-seed/wasm-pack-seed.test.sh"]]
+
+[checks.kache-wrappers]
+kind = "commands"
+commands = [["bash", "ccch/contrib/kache/kache-wrappers.test.sh"]]
 
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "release-hook-syntax"]
+checks = ["test", "release-hook-syntax", "sccache-corbet", "wasm-pack-seed", "kache-wrappers"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
@@ -42,3 +56,16 @@ commands = [["bash", ".ci/release-build-cellertools.sh"]]
 cache = false
 
 [publish]
+
+# The third-party compiler cache kache (kunobi-ninja/kache) with our patches, compiled from one pinned upstream commit
+# (kache/upstream.toml), and the cache edge ccch, this repository's crate: released the same way, each as static x86_64
+# Linux programs (kache: kache and kache-engine; ccch: ccch) plus SHA256SUMS, when a release is dispatched.
+[checks.kache-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-kache.sh"]]
+cache = false
+
+[checks.ccch-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-ccch.sh"]]
+cache = false
