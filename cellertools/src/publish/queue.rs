@@ -31,7 +31,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -364,18 +364,36 @@ fn extract_base(temp: &Path) -> Option<String> {
     is_sha256_id(id).then(|| id.to_owned())
 }
 
+/// A new file of our own for the answer of the stable channel. The name can be guessed and the directory is shared, so a
+/// name which exists already (another user's file or link) is never written through or read from.
+fn reserve_temp(dir: &str, pid: u32) -> Option<PathBuf> {
+    let dir = dir.trim_end_matches('/');
+    (0..100u32).find_map(|n| {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!("{n:02}")
+        };
+        let path = PathBuf::from(format!("{dir}/nixdeploy-stable.{pid}{suffix}.json"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()
+            .map(|_| path)
+    })
+}
+
 fn read_expected_base(url: &str) -> BaseOutcome {
     let tmpdir = std::env::var("TMPDIR")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "/tmp".to_owned());
-    // `${TMPDIR:-/tmp}` keeps a trailing slash verbatim (`//` is harmless);
-    // an empty TMPDIR is the default, as the shell reads it.
-    let temp = PathBuf::from(format!(
-        "{}/nixdeploy-stable.{}.json",
-        tmpdir.trim_end_matches('/'),
-        std::process::id()
-    ));
+    let Some(temp) = reserve_temp(&tmpdir, std::process::id()) else {
+        eprintln!("nixdeploy: cannot create a temporary file in {tmpdir}");
+        return BaseOutcome::FailMessage;
+    };
     let temp_str = temp.to_string_lossy().into_owned();
     let mut cmd = Command::new("curl");
     cmd.arg("-sS")
@@ -551,6 +569,21 @@ pub fn run_queue(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_planted_link_is_not_the_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("reserve-temp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "kept").unwrap();
+        let planted = dir.join("nixdeploy-stable.7.json");
+        let _ = fs::remove_file(&planted);
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let got = reserve_temp(dir.to_str().unwrap(), 7).unwrap();
+        assert_ne!(got, planted);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn utc_format_known_instants() {
