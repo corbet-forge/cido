@@ -2,7 +2,7 @@
 # The files of a kache release, made by the release run (`cidr release build`, product `kache`): the third-party source
 # pinned in kache/upstream.toml (one exact commit), the patches of kache/patches applied in file name order, and the two
 # programs the fleet runs (`kache`, the client, and `kache-engine`), named <program>-v<version>-<target>, one pair per
-# target of .ci/release-targets.sh (x86_64 and AArch64 Linux, AArch64 FreeBSD). The version and the output
+# Linux target of .ci/release-targets.sh (x86_64 and AArch64). The version and the output
 # directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
 # and the patches carry their tests; the fleet's consumer checks the binary it deploys.
 set -euo pipefail
@@ -61,6 +61,7 @@ for dir in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
 done
 # shellcheck source=release-targets.sh
 . "$root/.ci/release-targets.sh"
+targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl) # AArch64 FreeBSD follows once its full build is proven
 for target in "${targets[@]}"; do
   setup_target "$target"
   cargo build --locked --release --target "$target" --bin kache --bin kache-engine
