@@ -24,18 +24,23 @@ linux-x86_64 = "cellertools-v{version}-x86_64-unknown-linux-musl"
 name = "kache"
 kind = "binary"
 version = "kache/pyproject.toml"
-platforms = ["linux-x86_64"]
+# the build makes all three in every release (.ci/release-targets.sh), patch releases included
+platforms = ["linux-x86_64", "linux-aarch64", "freebsd-aarch64"]
 build = ["ccid", "check", "--repo", ".", "--check", "kache-release-build"]
 
 [program.artifacts]
 linux-x86_64 = ["kache-v{version}-x86_64-unknown-linux-musl", "kache-engine-v{version}-x86_64-unknown-linux-musl"]
+linux-aarch64 = ["kache-v{version}-aarch64-unknown-linux-musl", "kache-engine-v{version}-aarch64-unknown-linux-musl"]
+freebsd-aarch64 = ["kache-v{version}-aarch64-unknown-freebsd", "kache-engine-v{version}-aarch64-unknown-freebsd"]
 
 [[program]]
 name = "ccch"
 kind = "binary"
 version = "ccch/Cargo.toml"
-platforms = ["linux-x86_64"]
+platforms = ["linux-x86_64", "linux-aarch64", "freebsd-aarch64"]
 build = ["ccid", "check", "--repo", ".", "--check", "ccch-release-build"]
 
 [program.artifacts]
 linux-x86_64 = ["ccch-v{version}-x86_64-unknown-linux-musl"]
+linux-aarch64 = ["ccch-v{version}-aarch64-unknown-linux-musl"]
+freebsd-aarch64 = ["ccch-v{version}-aarch64-unknown-freebsd"]

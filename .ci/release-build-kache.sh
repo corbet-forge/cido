@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # The files of a kache release, made by the release run (`cidr release build`, product `kache`): the third-party source
 # pinned in kache/upstream.toml (one exact commit), the patches of kache/patches applied in file name order, and the two
-# programs the fleet runs (`kache`, the client, and `kache-engine`) compiled as static x86_64 Linux executables (musl,
-# linked by the toolchain's own rust-lld), named <program>-v<version>-x86_64-unknown-linux-musl. The version and the
-# output directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
+# programs the fleet runs (`kache`, the client, and `kache-engine`), named <program>-v<version>-<target>, one pair per
+# target of .ci/release-targets.sh (x86_64 and AArch64 Linux, AArch64 FreeBSD). The version and the output
+# directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
 # and the patches carry their tests; the fleet's consumer checks the binary it deploys.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
-target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 
 # The pins: plain `key = "value"` lines.
@@ -60,32 +59,31 @@ remap=(--remap-path-prefix="$work=/src" --remap-path-prefix="$sysroot=/rustc")
 for dir in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
   [ -d "$dir" ] && remap+=(--remap-path-prefix="${dir%/}=/cargo")
 done
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot/lib/rustlib/$host/bin/rust-lld"
-export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static -C strip=symbols --cap-lints=warn ${remap[*]}"
-# C parts of the dependencies (ring, zstd, sqlite, blake3) are compiled by the host's C compiler, with the host's glibc
-# headers, into objects that link against musl. So the glibc headers must not ask for anything only glibc has: no
-# hardening that needs its runtime (fortify checks, stack protector), the C standard before C23 (whose headers rename
-# string-conversion functions), and no large-file renaming (sqlite3 defines _FILE_OFFSET_BITS=64 unless it is already
-# set, and the headers then turn `open` into `open64`, `fstat` into `fstat64` and so on: musl has none of those symbols,
-# and off_t is 64 bits wide on x86_64 anyway).
-export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-cc}
-export NIX_HARDENING_ENABLE= # a Nix compiler wrapper adds the same hardening on its own
-export CFLAGS_x86_64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector -std=gnu17 -D_FILE_OFFSET_BITS=32 ${CFLAGS_x86_64_unknown_linux_musl:-}"
-cargo build --locked --release --target "$target" --bin kache --bin kache-engine
+# shellcheck source=release-targets.sh
+. "$root/.ci/release-targets.sh"
+for target in "${targets[@]}"; do
+  setup_target "$target"
+  cargo build --locked --release --target "$target" --bin kache --bin kache-engine
 
-for bin in kache kache-engine; do
-  out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
-  install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
-  # Each release file must be a static binary that runs anywhere, and the client must answer with the released version.
-  file -b "$out" | grep -q 'static' || { echo "$bin is not statically linked: $(file -b "$out")" >&2; exit 1; }
-  if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $bin" >&2; exit 1; fi
+  for bin in kache kache-engine; do
+    out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
+    install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
+    check_target_file "$out" "$target"
+    if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $bin" >&2; exit 1; fi
+  done
+  # A file this machine can run must answer with the released version: the client finds the engine beside itself under
+  # the plain name, so it is run from a staged copy of the pair.
+  if [ "$target" = x86_64-unknown-linux-musl ]; then
+    mkdir -p "$work/stage/bin"
+    install -m 0755 "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache"
+    install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache-engine"
+    actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
+    [ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
+  else
+    grep -a -q -F -e "(corbet build, upstream $upstream_base + $patch_count patches)" "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" || { echo "the $target files do not name this release's patches" >&2; exit 1; }
+  fi
 done
-# The client finds the engine beside itself under the plain name: run it from a staged copy of the pair.
-mkdir -p "$work/stage/bin"
-install -m 0755 "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache"
-install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache-engine"
-actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
-[ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
+
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
 # (0001 .. 0010 and 0012 .. 0017 in file name order; 0011 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
 markers=(
@@ -107,8 +105,12 @@ markers=(
   "cannot be loaded from this environment"
   "host.v1:"
 )
-engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
-client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"
-for marker in "${markers[@]}"; do
-  grep -a -q -F -e "$marker" "$engine" "$client" || { echo "no release file carries the patch marker: $marker" >&2; exit 1; }
+# Linux files carry every mark; the FreeBSD build leaves Linux-only code out, so it is held by the version line above.
+for target in "${targets[@]}"; do
+  case $target in *-linux-*) ;; *) continue ;; esac
+  engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
+  client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"
+  for marker in "${markers[@]}"; do
+    grep -a -q -F -e "$marker" "$engine" "$client" || { echo "no $target file carries the patch marker: $marker" >&2; exit 1; }
+  done
 done

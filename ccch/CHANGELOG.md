@@ -8,6 +8,7 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- `ccch` `0.1.2` and kache `2.5.4`: every release also holds the files for AArch64 Linux (static) and AArch64 FreeBSD, cross-built (`.ci/release-targets.sh`).
 - kache `2.5.4` (18 patches), patches 0013 to 0017, against clean-ups and start-ups that made builds wait:
   0013: on cgroup v2 a client finds its cgroup without reading `/proc/self/mountinfo`, which holds the kernel's mount lock.
   0014: the daemon's clean-up takes a lock only for a publication state it is about to remove, not for every one it keeps.
