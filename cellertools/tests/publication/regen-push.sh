@@ -12,7 +12,7 @@
 # name, the copies of the old functions below get ONE textual substitution,
 # applied only to this recorder's copies: the old hard-coded push argument
 # becomes `cache-a:fleet` and the old hard-coded config server becomes
-# `cache-a` (the sed programs below spell both old values). The reason: the
+# `cache-a` (the sed programs below find both old values by their shape). The reason: the
 # recordings must name no server of ours, while everything else (argv shape,
 # config text shape, exit codes) is recorded unchanged.
 set -eu
@@ -30,7 +30,7 @@ mkdir -p "$golden"
 # phases file, so `fleet_celler_realized` records `cache-a:fleet`.
 phases_copy=$(mktemp)
 trap 'rm -f -- "$phases_copy"' EXIT HUP INT TERM
-sed 's/srv:fleet/cache-a:fleet/g; s/\[servers\.srv\]/[servers.cache-a]/g' \
+sed 's/[A-Za-z0-9_-]*:fleet\b/cache-a:fleet/g; s/\[servers\.[^]]*\]/[servers.cache-a]/g' \
   "$OLD_SCRIPTS/fleet-build-phases.sh" > "$phases_copy"
 . "$phases_copy"
 rm -f -- "$phases_copy"
@@ -41,7 +41,7 @@ trap - EXIT HUP INT TERM
 # the source revision; the recording stands in for it. The same declared
 # substitution is applied to this recorder's copy of the two functions.
 fleet_celler_installable() { printf '%s\n' 'git+https://example.invalid/nixcache?rev=0123456789abcdef0123456789abcdef01234567#packages.x86_64-linux.celler'; }
-eval "$(sed -n '/^fleet_celler_client()/,/^}/p; /^fleet_celler_seed()/,/^}/p' "$OLD_SCRIPTS/fleet-build.sh" | sed 's/srv:fleet/cache-a:fleet/g; s/\[servers\.srv\]/[servers.cache-a]/g')"
+eval "$(sed -n '/^fleet_celler_client()/,/^}/p; /^fleet_celler_seed()/,/^}/p' "$OLD_SCRIPTS/fleet-build.sh" | sed 's/[A-Za-z0-9_-]*:fleet\b/cache-a:fleet/g; s/\[servers\.[^]]*\]/[servers.cache-a]/g')"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM

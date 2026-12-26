@@ -33,11 +33,11 @@ directory that is a symlink or not the caller's, or a private one that group or 
 ## A sandboxed caller never starts the shared server
 
 The shared server is one process for every caller of its port, and it outlives the job that happens to start it. `csandbox` (bwrap, `CSANDBOX_ACTIVE=1`) shows a
-caller a narrowed mount namespace: `$HOME` is an empty tmpfs plus a few same-path binds, and `~/agents/scratch` holds only the caller's lane and the ccid hold list.
+caller a narrowed mount namespace: `$HOME` is an empty tmpfs plus a few same-path binds, and the shared scratch folder holds only the caller's lane and the ccid hold list.
 sccache 0.18 starts a server whenever its client finds the port closed, and the server double-forks to `systemd --user`, so the sandbox does not take it down
 (no pid namespace is unshared). A server started that way sees only the sandbox's paths; the panic described above then hangs every outside caller whose compiler it
 cannot see. Reproduced 2026-12-20 on a spare port with the previous wrapper: the server was left listening after the sandbox ended, parent pid 798, mount namespace
-of the sandbox, `~/agents/scratch` listing only `ccidbump` and `cid`, and an outside `sccache <runner-suite rustc> -vV` slept until killed.
+of the sandbox, the shared scratch folder listing only two lanes, and an outside `sccache <runner-suite rustc> -vV` slept until killed.
 
 The wrapper therefore starts nothing when `CSANDBOX_ACTIVE=1` (what csandbox sets) or `SCCACHE_CORBET_SANDBOXED=1` (any other sandbox) is in its environment:
 
