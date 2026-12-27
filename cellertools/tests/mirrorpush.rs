@@ -339,3 +339,58 @@ fn a_changed_request_puts_the_public_paths_off() {
     assert!(o.out.contains("every path of our own is in mirror:fleet"));
     assert!(!f.log().contains(&f.bigger));
 }
+
+#[test]
+fn mirror_part_own_pushes_no_public_path() {
+    let f = Fixture::new();
+    let public = format!("{} {}", f.s1, f.bigger);
+    let request = f.dir.path().join("request");
+    fs::write(&request, "newer\n").unwrap();
+    let request = request.to_string_lossy().into_owned();
+    let o = f.run(
+        &with(&[
+            ("MIRROR_BIG_JOBS", "1"),
+            ("FAKE_PUBLIC", &public),
+            ("MIRROR_PART", "own"),
+            // even with a stale request sha, own-only finishes our own part and never puts off
+            ("MIRROR_REQUEST", &request),
+            ("MIRROR_REQUEST_SHA", "of-the-old-request"),
+        ]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 0, "{}", o.err);
+    let p = pushes(&f);
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[0].len(), 4, "our small paths: {p:?}");
+    assert!(!p[0].contains(&f.s1));
+    assert_eq!(p[1], std::slice::from_ref(&f.biggest), "our big path");
+    assert!(!f.log().contains(&f.s1));
+    assert!(!f.log().contains(&f.bigger));
+    assert!(o.out.contains("every path of our own is in mirror:fleet"));
+    assert!(!o.out.contains("done, every path of the closure"));
+
+    // a failing big own path still fails with status 1 in own-only mode
+    let o = f.run(
+        &with(&[
+            ("FAKE_PUBLIC", &public),
+            ("MIRROR_PART", "own"),
+            ("FAKE_FAIL_PATH", &f.biggest),
+        ]),
+        &f.roots(),
+    );
+    assert_eq!(o.code, 1, "{}", o.err);
+    assert!(!f.log().contains(&f.s1));
+    assert!(!f.log().contains(&f.bigger));
+}
+
+#[test]
+fn unknown_mirror_part_is_refused() {
+    let f = Fixture::new();
+    for bad in ["public", "both", "bogus"] {
+        let o = f.run(&with(&[("MIRROR_PART", bad)]), &f.roots());
+        assert_eq!(o.code, 2, "{bad}: {}", o.err);
+        assert!(o.err.contains("MIRROR_PART"), "{bad}: {}", o.err);
+        assert!(o.err.contains(bad), "{bad}: {}", o.err);
+        assert_eq!(f.log(), "", "{bad} must push nothing");
+    }
+}

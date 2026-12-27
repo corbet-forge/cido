@@ -16,10 +16,12 @@
 //!   big tier    every other path, smallest first, one `celler push` each (MIRROR_BIG_JOBS at once, default 2), each with
 //!               MIRROR_BIG_ATTEMPTS (default 2) attempts of MIRROR_BIG_TIMEOUT seconds (default 7200). One big path that fails
 //!               costs only itself.
+//! MIRROR_PART: when `own`, pushes only our own part (no public path, never puts off); unset pushes both parts; any other
+//! value is refused (exit 2).
 //! MIRROR_REQUEST (a file) with MIRROR_REQUEST_SHA (the sha256 of what the caller read from it): when the file no longer is
 //! that, no further public path is started and the run ends with status 3, so that the newer request's own files go first.
-//! Exit status: 0 everything the roots need is in the cache, 1 something did not land, 2 no roots on stdin, 3 the public
-//! part was put off for a newer request (never when a path of this run failed).
+//! Exit status: 0 everything requested is in the cache, 1 something did not land, 2 usage error or no roots on stdin, 3 the
+//! public part was put off for a newer request (never when a path of this run failed).
 //! Tools: CELLER (default `celler`), NIX_STORE (default `nix-store`) and NIX (default `nix`); the client's configuration (HOME, XDG_CONFIG_HOME)
 //! must already know the server.
 
@@ -49,6 +51,8 @@ struct Settings {
     nix: String,
     /// The caller's request file and what it held when the caller read it.
     request: Option<(String, String)>,
+    /// True when MIRROR_PART=own: push only our own part, skip public paths.
+    own_only: bool,
     small_max_text: String,
     small_max: u64,
     small_jobs: String,
@@ -79,6 +83,14 @@ fn secs(name: &str, default: &str) -> Res<Option<f64>> {
 }
 
 fn settings() -> Res<Settings> {
+    let own_only = match env_nonempty("MIRROR_PART").as_deref() {
+        None => false,
+        Some("own") => true,
+        Some(other) => {
+            eprintln!("{PROG}: MIRROR_PART: unknown value '{other}' (expected 'own' or unset)");
+            return Err(Fail(2));
+        }
+    };
     let small_max_text = env_nonempty("MIRROR_SMALL_MAX_MIB").unwrap_or_else(|| "64".to_owned());
     let mib = int("MIRROR_SMALL_MAX_MIB", "64")?;
     Ok(Settings {
@@ -87,6 +99,7 @@ fn settings() -> Res<Settings> {
         nix: env_nonempty("NIX").unwrap_or_else(|| "nix".to_owned()),
         // an empty sha is a request file that was not there
         request: env_nonempty("MIRROR_REQUEST").zip(std::env::var("MIRROR_REQUEST_SHA").ok()),
+        own_only,
         small_max_text,
         small_max: u64::try_from(mib).unwrap_or(0).saturating_mul(1_048_576),
         small_jobs: int("MIRROR_SMALL_JOBS", "4")?.to_string(),
@@ -187,19 +200,37 @@ fn mirrorpush(args: &[String]) -> Res<()> {
         s.small_max_text,
         own.big.len() + others.big.len()
     );
-    println!(
-        "{PROG}: our own first: {} small and {} big paths; then public (signed by cache.nixos.org): {} small and {} big",
-        own.small.len(),
-        own.big.len(),
-        others.small.len(),
-        others.big.len()
-    );
+    if s.own_only {
+        println!(
+            "{PROG}: our own only: {} small and {} big paths ({} small and {} big public skipped)",
+            own.small.len(),
+            own.big.len(),
+            others.small.len(),
+            others.big.len()
+        );
+    } else {
+        println!(
+            "{PROG}: our own first: {} small and {} big paths; then public (signed by cache.nixos.org): {} small and {} big",
+            own.small.len(),
+            own.big.len(),
+            others.small.len(),
+            others.big.len()
+        );
+    }
 
     let (own_failed, _) = push_part(&s, &target, &own, &|| false)?;
     if own_failed.is_empty() {
         println!("{PROG}: every path of our own is in {target}");
     } else {
         report(&own_failed, own.big.len());
+    }
+    // In own-only mode (used beside an in-flight public push for a newer request), stop before public paths and never put off.
+    if s.own_only {
+        return if own_failed.is_empty() {
+            Ok(())
+        } else {
+            Err(Fail(1))
+        };
     }
     let newer = || request_changed(&s);
     let public_count = others.small.len() + others.big.len();

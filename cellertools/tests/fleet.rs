@@ -640,6 +640,164 @@ fn mirror_a_newer_request_goes_before_the_old_public_paths() {
     has(&r.o.out, "all mirrored roots complete");
 }
 
+/// Put-offs do not count towards the three-pass limit and every pass gets MIRROR_REQUEST: a third and a fourth newer
+/// request still send their own paths before the old public paths.
+#[test]
+fn mirror_a_third_and_fourth_newer_request_still_go_first() {
+    let mut c = Case::new();
+    let bin = c.root.path().join("bin");
+    fs::write(c.fix().join("spool/request"), "/nix/store/10-req1\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(
+        c.fix().join("have"),
+        format!(
+            "{have}/nix/store/10-req1\n/nix/store/11-req2\n/nix/store/12-req3\n/nix/store/13-req4\n/nix/store/14-req5\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        c.fix().join("sigs"),
+        "/nix/store/5-dep\tcache.nixos.org-1:sig\n",
+    )
+    .unwrap();
+    // Each of the first four own batches sees a newer publication written to the spool before public paths start.
+    stub(
+        &bin,
+        "celler",
+        "case \"$1\" in\n  push)\n    printf 'batch %s\\n' \"$(cat | tr '\\n' ' ')\" >> \"$CALLS\"\n    n=$(grep -c '^batch ' \"$CALLS\")\n    case \"$n\" in\n      1) printf '/nix/store/11-req2\\n' > \"$SPOOL/request\" ;;\n      2) printf '/nix/store/12-req3\\n' > \"$SPOOL/request\" ;;\n      3) printf '/nix/store/13-req4\\n' > \"$SPOOL/request\" ;;\n      4) printf '/nix/store/14-req5\\n' > \"$SPOOL/request\" ;;\n    esac\n    ;;\nesac\n",
+    );
+    stub(
+        &bin,
+        "nix-store",
+        "case $1 in\n  -r) ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do echo 1000; done ;;\n  --store) ;;\n  *) exit 2 ;;\nesac\n",
+    );
+    let r = c.run("fleetmirror", &[("CELLERTOOLS_MIRROR_PUSH", "")]);
+    assert_eq!(r.o.code, 0, "{}\n{}", r.o.err, r.calls);
+    let batches: Vec<&str> = r
+        .calls
+        .lines()
+        .filter(|l| l.starts_with("batch "))
+        .collect();
+    assert_eq!(
+        batches,
+        [
+            "batch /nix/store/1-h1 /nix/store/10-req1 ",
+            "batch /nix/store/1-h1 /nix/store/10-req1 /nix/store/11-req2 ",
+            "batch /nix/store/1-h1 /nix/store/10-req1 /nix/store/11-req2 /nix/store/12-req3 ",
+            "batch /nix/store/1-h1 /nix/store/10-req1 /nix/store/11-req2 /nix/store/12-req3 /nix/store/13-req4 ",
+            "batch /nix/store/1-h1 /nix/store/10-req1 /nix/store/11-req2 /nix/store/12-req3 /nix/store/13-req4 /nix/store/14-req5 ",
+            "batch /nix/store/5-dep ",
+        ],
+        "{}",
+        r.calls
+    );
+    assert_eq!(
+        r.o.out.matches("its own paths go first").count(),
+        4,
+        "{}",
+        r.o.out
+    );
+    has(&r.o.out, "all mirrored roots complete");
+}
+
+/// While a big public path is in flight, newer requests get own-only pushes beside it (one after the other) so their own
+/// paths land before that big public upload finishes; the in-flight upload is never killed, and remaining public paths wait
+/// for the next pass.
+#[test]
+fn mirror_own_paths_of_a_newer_request_land_before_an_in_flight_big_public_path_ends() {
+    let mut c = Case::new();
+    let bin = c.root.path().join("bin");
+    fs::write(
+        c.fix().join("closure/1-h1"),
+        "/nix/store/5-pub1\n/nix/store/5-pub2\n",
+    )
+    .unwrap();
+    fs::write(c.fix().join("closure/6-new1"), "/nix/store/6-pub\n").unwrap();
+    fs::write(
+        c.fix().join("sigs"),
+        "/nix/store/5-pub1\tcache.nixos.org-1:sig\n/nix/store/5-pub2\tcache.nixos.org-1:sig\n/nix/store/6-pub\tcache.nixos.org-1:sig\n",
+    )
+    .unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(
+        c.fix().join("have"),
+        format!("{have}/nix/store/5-pub1\n/nix/store/5-pub2\n/nix/store/6-new1\n/nix/store/6-pub\n/nix/store/7-new2\n"),
+    )
+    .unwrap();
+    stub(
+        &bin,
+        "nix-store",
+        "case $1 in\n  -r) ;;\n  -qR) shift; for r in \"$@\"; do printf '%s\\n' \"$r\"; c=$FIX/closure/${r##*/}; [ ! -r \"$c\" ] || cat \"$c\"; done ;;\n  -q) shift 2; for p in \"$@\"; do case \"$p\" in /nix/store/5-pub1) echo 100000000 ;; /nix/store/5-pub2) echo 120000000 ;; *) echo 1000 ;; esac; done ;;\n  --store) ;;\n  *) exit 2 ;;\nesac\n",
+    );
+    stub(
+        &bin,
+        "celler",
+        "case \"$1\" in\n  push)\n    if printf '%s\\n' \"$*\" | grep -Fq -- '--stdin'; then\n      paths=$(cat | tr '\\n' ' ')\n      printf 'stdin %s\\n' \"$paths\" >> \"$CALLS\"\n      case \" $paths \" in\n        *\" /nix/store/6-new1 \"*)\n          if [ ! -e \"$FIX/landed-new1\" ]; then\n            : > \"$FIX/landed-new1\"\n            printf '/nix/store/7-new2\\n' > \"$SPOOL/request\"\n          fi\n          ;;\n      esac\n      case \" $paths \" in\n        *\" /nix/store/7-new2 \"*)\n          : > \"$FIX/landed-new2\"\n          ;;\n      esac\n    else\n      path=\"\"\n      for a in \"$@\"; do case \"$a\" in /nix/store/*) path=$a ;; esac; done\n      if [ \"$path\" = \"/nix/store/5-pub1\" ] && [ ! -e \"$FIX/waited-pub1\" ]; then\n        : > \"$FIX/waited-pub1\"\n        printf 'start big %s\\n' \"$path\" >> \"$CALLS\"\n        printf '/nix/store/6-new1\\n' > \"$SPOOL/request\"\n        i=0\n        while [ ! -e \"$FIX/landed-new1\" ] || [ ! -e \"$FIX/landed-new2\" ]; do\n          i=$((i + 1))\n          [ \"$i\" -lt 80 ] || break\n          sleep 0.1\n        done\n        printf 'end big %s\\n' \"$path\" >> \"$CALLS\"\n      else\n        printf 'big %s\\n' \"$path\" >> \"$CALLS\"\n      fi\n    fi\n    ;;\nesac\n",
+    );
+    let r = c.run(
+        "fleetmirror",
+        &[("CELLERTOOLS_MIRROR_PUSH", ""), ("MIRROR_BIG_JOBS", "1")],
+    );
+    assert_eq!(r.o.code, 0, "{}\n{}\n{}", r.o.out, r.o.err, r.calls);
+    let lines: Vec<&str> = r.calls.lines().collect();
+    let pos = |needle: &str| -> usize {
+        lines
+            .iter()
+            .position(|l| *l == needle)
+            .unwrap_or_else(|| panic!("missing `{needle}` in:\n{}", r.calls))
+    };
+    let start = pos("start big /nix/store/5-pub1");
+    let new1 = pos("stdin /nix/store/6-new1 ");
+    let new2 = pos("stdin /nix/store/7-new2 ");
+    let end = pos("end big /nix/store/5-pub1");
+    let pub2 = pos("big /nix/store/5-pub2");
+    assert!(
+        start < new1 && new1 < new2 && new2 < end && end < pub2,
+        "unexpected order:\n{}",
+        r.calls
+    );
+    // Neither the newer request's public path nor the queued big public path ran during the in-flight upload.
+    for line in &lines[start..end] {
+        hasnt(line, "/nix/store/6-pub");
+        hasnt(line, "/nix/store/5-pub2");
+    }
+    has(&r.o.out, "its own paths go first");
+    has(&r.o.out, "all mirrored roots complete");
+}
+
+/// A failing own-only push is reported on stderr, is not retried for the same request before the next pass, and does not
+/// fail the run when the next pass pushes everything and succeeds.
+#[test]
+fn mirror_a_failing_own_only_push_does_not_fail_the_run_when_the_next_pass_succeeds() {
+    let mut c = Case::new();
+    fs::write(c.fix().join("spool/request"), "/nix/store/9-req\n").unwrap();
+    let have = fs::read_to_string(c.fix().join("have")).unwrap();
+    fs::write(c.fix().join("have"), format!("{have}/nix/store/6-new\n")).unwrap();
+    stub(
+        &c.root.path().join("bin"),
+        "celler-mirror-push",
+        "stdin=$(cat | tr '\\n' ' ')\nprintf 'push part=%s stdin=%s\\n' \"${MIRROR_PART:-both}\" \"$stdin\" >> \"$CALLS\"\nif [ \"${MIRROR_PART:-}\" = \"own\" ]; then\n  : > \"$FIX/own-tried\"\n  exit 1\nfi\nif [ ! -e \"$FIX/pass1-done\" ]; then\n  : > \"$FIX/pass1-done\"\n  printf '/nix/store/6-new\\n' > \"$SPOOL/request\"\n  i=0\n  while [ ! -e \"$FIX/own-tried\" ]; do\n    i=$((i + 1))\n    [ \"$i\" -lt 80 ] || break\n    sleep 0.1\n  done\n  sleep 2.2\n  exit 3\nfi\n",
+    );
+    let r = c.run("fleetmirror", &[]);
+    assert_eq!(r.o.code, 0, "{}\n{}\n{}", r.o.out, r.o.err, r.calls);
+    has(
+        &r.o.err,
+        "own-only push for newer mirror request failed (rc=1)",
+    );
+    let pushes: Vec<&str> = r.calls.lines().filter(|l| l.starts_with("push ")).collect();
+    assert_eq!(
+        pushes,
+        [
+            "push part=both stdin=/nix/store/1-h1 /nix/store/9-req ",
+            "push part=own stdin=/nix/store/6-new ",
+            "push part=both stdin=/nix/store/1-h1 /nix/store/6-new /nix/store/9-req ",
+        ],
+        "{}",
+        r.calls
+    );
+    has(&r.o.out, "all mirrored roots complete");
+}
+
 /// `printf roots | sort -u | celler-mirror-push fra:fleet`: the pusher is the last stage; its status ends the unit, nothing is
 /// recorded as pushed (the next run pushes again) and no success line is printed.
 #[test]
