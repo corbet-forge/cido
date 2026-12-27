@@ -17,21 +17,66 @@ mac_cross_repository=https://git.corbet.ch/corbet-forge/cidb.git
 mac_cross_commit=ea8c066803f0738d0d7775c21f709d3540ac6c82
 apple_targets=(x86_64-apple-darwin aarch64-apple-darwin)
 
-# Build the programs a mac-cross data file names, from the current directory, into <out>/<name>/<target>/.
-mac_cross_build() { # data-file out
-  local tool="$work/mac-cross-repo" zig zigbuild rcodesign llvm python sdk target upper
+# Everything a release takes from elsewhere is here before the first compile, so that a broken download costs seconds and
+# not the builds already finished. Files fetched by URL are kept by their sha256 outside the run's temporary folder.
+foreign_dir=${CI_CACHE_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}}/release-foreign
+
+# Fetch <url> to $foreign_dir/<sha256>, unless it is there. Every attempt resumes where the last one stopped, so it is a
+# loop: curl's own --retry starts again from where its run started.
+fetch_file() { # url sha256
+  local file="$foreign_dir/$2"
+  holds() { echo "$2  $1" | sha256sum -c --quiet - >/dev/null 2>&1; }
+  mkdir -p "$foreign_dir"
+  (
+    flock 9 # two release runs may share the folder
+    holds "$file" "$2" && exit 0
+    for attempt in 1 2 3 4 5 6 7 8 9; do
+      holds "$file.part" "$2" && break
+      curl -fsSL --connect-timeout 20 -C - -o "$file.part" "$1" && break
+      [ "$attempt" = 9 ] && { echo "cannot fetch $1" >&2; exit 1; }
+      sleep 5
+    done
+    holds "$file.part" "$2" || { rm -f "$file.part"; echo "$1 is not the pinned file" >&2; exit 1; }
+    mv "$file.part" "$file"
+  ) 9>"$file.lock"
+}
+
+# For all targets: the Rust standard libraries, the pinned compilers, the FreeBSD base set and the crates.
+fetch_foreign() {
+  local target name
+  fetch_file "https://download.freebsd.org/releases/arm64/aarch64/$freebsd_release-RELEASE/base.txz" "$freebsd_base_sha256"
+  for target in "${targets[@]}"; do
+    [ -d "$sysroot/lib/rustlib/$target/lib" ] || rustup target add "$target"
+  done
+  for name in pkgsCross.aarch64-multiplatform-musl.stdenv.cc llvmPackages.clang-unwrapped llvmPackages.lld llvmPackages.llvm; do
+    pinned "$name^out" >/dev/null
+  done
+  cargo fetch --locked
+}
+
+# For macOS: the mac-cross tool, its pinned tools and Apple's SDK.
+fetch_mac() {
+  local tool="$work/mac-cross-repo" target
   git init -q "$tool"
   git -C "$tool" fetch -q --depth 1 "$mac_cross_repository" "$mac_cross_commit"
   git -C "$tool" checkout -q --detach FETCH_HEAD
   [ "$(git -C "$tool" rev-parse HEAD)" = "$mac_cross_commit" ] || { echo "the fetched mac-cross is not $mac_cross_commit" >&2; exit 1; }
-  zig=$(pinned zig^out)
-  zigbuild=$(pinned cargo-zigbuild^out)
-  rcodesign=$(pinned rcodesign^out)
-  llvm=$(pinned llvmPackages.llvm^out)
-  python=$(pinned python3^out)
-  sdk=$(pinned legacyPackages.aarch64-darwin.apple-sdk.src)
-  [ "$(nix --extra-experimental-features nix-command hash path "$sdk")" = "$(sed -n 's/.*"hash": "\([^"]*\)".*/\1/p' "$tool/mac-cross/sdk.json")" ] \
+  mac_zig=$(pinned zig^out)
+  mac_zigbuild=$(pinned cargo-zigbuild^out)
+  mac_rcodesign=$(pinned rcodesign^out)
+  mac_llvm=$(pinned llvmPackages.llvm^out)
+  mac_python=$(pinned python3^out)
+  mac_sdk=$(pinned legacyPackages.aarch64-darwin.apple-sdk.src)
+  [ "$(nix --extra-experimental-features nix-command hash path "$mac_sdk")" = "$(sed -n 's/.*"hash": "\([^"]*\)".*/\1/p' "$tool/mac-cross/sdk.json")" ] \
     || { echo "the macOS SDK is not the one mac-cross pins" >&2; exit 1; }
+  for target in "${apple_targets[@]}"; do
+    [ -d "$sysroot/lib/rustlib/$target/lib" ] || rustup target add "$target"
+  done
+}
+
+# Build the programs a mac-cross data file names, from the current directory, into <out>/<name>/<target>/.
+mac_cross_build() { # data-file out
+  local tool="$work/mac-cross-repo" target upper
   install -m 0755 "$tool/mac-cross/zig-shim.sh" "$work/zig-shim"
   for target in "${apple_targets[@]}"; do
     upper=${target//-/_}
@@ -39,9 +84,9 @@ mac_cross_build() { # data-file out
     export "CARGO_TARGET_${upper}_RUSTFLAGS=-C strip=symbols --cap-lints=warn ${remap[*]}"
     export "CFLAGS_${target//-/_}=-ffile-prefix-map=$work=/src -ffile-prefix-map=$cargo_home=/cargo"
   done
-  PATH="$zigbuild/bin:$rcodesign/bin:$llvm/bin:$zig/bin:$PATH" MAC_CROSS_SDK="$sdk" MAC_CROSS_SHIM="$work/zig-shim" \
-    MAC_CROSS_ZIG="$zig/bin/zig" MAC_CROSS_SDK_PIN="$tool/mac-cross/sdk.json" \
-    "$python/bin/python3" "$tool/mac-cross/mac-cross" build --config "$1" --out "$2"
+  PATH="$mac_zigbuild/bin:$mac_rcodesign/bin:$mac_llvm/bin:$mac_zig/bin:$PATH" MAC_CROSS_SDK="$mac_sdk" MAC_CROSS_SHIM="$work/zig-shim" \
+    MAC_CROSS_ZIG="$mac_zig/bin/zig" MAC_CROSS_SDK_PIN="$tool/mac-cross/sdk.json" \
+    "$mac_python/bin/python3" "$tool/mac-cross/mac-cross" build --config "$1" --out "$2"
 }
 
 setup_x86_64_unknown_linux_musl() {
@@ -75,10 +120,8 @@ setup_aarch64_unknown_freebsd() {
   clang=$(pinned llvmPackages.clang-unwrapped^out)
   lld=$(pinned llvmPackages.lld^out)
   llvm=$(pinned llvmPackages.llvm^out)
-  curl -fsSL --retry 3 -o "$work/freebsd-base.txz" "https://download.freebsd.org/releases/arm64/aarch64/$freebsd_release-RELEASE/base.txz"
-  echo "$freebsd_base_sha256  $work/freebsd-base.txz" | sha256sum -c --quiet - || { echo "the FreeBSD base set is not the pinned one" >&2; exit 1; }
   mkdir -p "$work/freebsd"
-  tar -xJf "$work/freebsd-base.txz" -C "$work/freebsd" ./lib ./usr/lib ./usr/include ./usr/libdata
+  tar -xJf "$foreign_dir/$freebsd_base_sha256" -C "$work/freebsd" ./lib ./usr/lib ./usr/include ./usr/libdata
   printf '#!/bin/sh\nexec %s/bin/clang --target=aarch64-unknown-freebsd%s --sysroot=%s --ld-path=%s/bin/ld.lld -Wno-unused-command-line-argument "$@"\n' \
     "$clang" "$freebsd_release" "$work/freebsd" "$lld" >"$work/freebsd-cc"
   chmod 0755 "$work/freebsd-cc"

@@ -70,6 +70,8 @@ check_target_release() { # triple
 
 # Thin LTO instead of upstream's fat, for every target: 200 cache hits each took 31.8 ms with either, processor time +1.5 %, and one build 9 minutes instead of about 20.
 export CARGO_PROFILE_RELEASE_LTO=thin
+fetch_foreign
+fetch_mac
 for target in "${targets[@]}"; do
   setup_target "$target"
   cargo build --locked --release --target "$target" --bin kache --bin kache-engine

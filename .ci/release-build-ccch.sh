@@ -28,6 +28,7 @@ for dir in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
 done
 # shellcheck source=release-targets.sh
 . "$root/.ci/release-targets.sh"
+fetch_foreign
 for target in "${targets[@]}"; do
   setup_target "$target"
   cargo build --locked --release --target "$target" -p ccch --bin ccch
