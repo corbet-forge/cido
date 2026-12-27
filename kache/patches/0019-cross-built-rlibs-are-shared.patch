@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:19:58 +0100
+Subject: [PATCH] key: AArch64 rlibs built with --target are shared across hosts
+
+With --target Cargo gives a unit the same metadata on every host, but the
+host mark of 0018 kept an x86_64 cross build and a native AArch64 build apart.
+An rlib for an AArch64 target from a host-neutral registry unit (no build
+script, proc macro or dylib extern, no CPU taken from the building machine)
+folds, instead of the mark, the content of the target's core and std, so a
+rebuilt toolchain does not share with the official one.
+---
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index 732c3db..6929219 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -2241,6 +2241,48 @@ pub(crate) fn platform_mark(arch: &str, os: &str) -> Option<String> {
+     (arch != "x86_64" || os != "linux").then(|| format!("{arch}-{os}"))
+ }
+ 
++/// The standard library files of a unit whose result any host may reuse, or
++/// `None` when the unit keeps its host mark. Shared are AArch64 rlibs cross- or
++/// natively built with `--target`: Cargo gives them the same `-C metadata` on
++/// every host. That needs a host-neutral registry unit (no build script, proc
++/// macro or dylib extern), a library output only and no CPU taken from the
++/// building machine. The compiler's version banner is in the key either way; it
++/// does not tell a rebuilt toolchain from the official one, so the target's own
++/// `core` and `std` are keyed by content.
++fn cross_shared_std(
++    args: &RustcArgs,
++    host_neutral: bool,
++    sysroot: impl FnOnce() -> Option<PathBuf>,
++) -> Option<Vec<PathBuf>> {
++    let target = args.target.as_deref()?;
++    let library_only = !args.crate_types.is_empty()
++        && args
++            .crate_types
++            .iter()
++            .all(|kind| kind == "lib" || kind == "rlib");
++    let machine_cpu = args.codegen_opts.iter().any(|(name, value)| {
++        matches!(name.as_str(), "target-cpu" | "tune-cpu") && value.as_deref() == Some("native")
++    });
++    if !host_neutral || !library_only || machine_cpu || !target.starts_with("aarch64-") {
++        return None;
++    }
++    let libdir = sysroot()?.join("lib/rustlib").join(target).join("lib");
++    let mut libraries: Vec<PathBuf> = std::fs::read_dir(libdir)
++        .ok()?
++        .filter_map(|entry| Some(entry.ok()?.path()))
++        .filter(|path| {
++            path.file_name()
++                .and_then(|name| name.to_str())
++                .is_some_and(|name| {
++                    name.ends_with(".rlib")
++                        && (name.starts_with("libcore-") || name.starts_with("libstd-"))
++                })
++        })
++        .collect();
++    libraries.sort();
++    (!libraries.is_empty()).then_some(libraries)
++}
++
+ /// Folds [`platform_mark`] of this program into a C, C++ or nvcc key.
+ pub(crate) fn fold_platform_mark(hasher: &mut blake3::Hasher) {
+     fold_host_mark(
+@@ -4250,7 +4292,25 @@ fn compute_key_into(
+         publish_host_neutral_decision(args, remap_set);
+     }
+     hash_rustc_version_for_unit(&mut hasher, &rustc_version, drop_host, namespace);
+-    fold_host_mark(&mut hasher, rustc_host_mark(&rustc_version));
++    // A cross-shared unit names its standard library instead of its host.
++    match cross_shared_std(args, host_neutral_root.is_some(), || {
++        get_rustc_sysroot_for(args, invocation)
++    })
++    .map(|libraries| {
++        libraries
++            .iter()
++            .map(|library| file_hasher.hash(library))
++            .collect::<Result<Vec<_>>>()
++    })
++    .transpose()?
++    {
++        Some(digests) => fold_field(
++            &mut hasher,
++            b"cross_shared.v1:",
++            digests.join(",").as_bytes(),
++        ),
++        None => fold_host_mark(&mut hasher, rustc_host_mark(&rustc_version)),
++    }
+     tracing::trace!(
+         "[key:{}] rustc_version={}",
+         crate_name,
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index a3e34ed..c7bb0df 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -25423,3 +25423,77 @@ fn only_x86_64_linux_keys_carry_no_host_mark() {
+     .collect();
+     assert_eq!(platform_keys.len(), 4);
+ }
++
++#[test]
++fn only_aarch64_registry_rlibs_built_with_a_target_are_cross_shared() {
++    let dir = tempfile::tempdir().unwrap();
++    let libdir = dir.path().join("lib/rustlib/aarch64-unknown-linux-gnu/lib");
++    std::fs::create_dir_all(&libdir).unwrap();
++    for name in [
++        "libcore-1.rlib",
++        "libstd-1.rlib",
++        "libstd-1.so",
++        "liballoc-1.rlib",
++    ] {
++        std::fs::write(libdir.join(name), name).unwrap();
++    }
++    let shared = |extra: &[&str], host_neutral: bool| {
++        let mut command = vec!["rustc", "--crate-name", "dep", "src/lib.rs"];
++        command.extend_from_slice(extra);
++        let command: Vec<String> = command.iter().map(|word| word.to_string()).collect();
++        let args = RustcArgs::parse_for(&command, &InvocationEnv::capture()).unwrap();
++        cross_shared_std(&args, host_neutral, || Some(dir.path().to_path_buf()))
++    };
++    let lib = [
++        "--crate-type",
++        "lib",
++        "--target",
++        "aarch64-unknown-linux-gnu",
++    ];
++    assert_eq!(
++        shared(&lib, true),
++        Some(vec![
++            libdir.join("libcore-1.rlib"),
++            libdir.join("libstd-1.rlib")
++        ])
++    );
++    // a build script, proc macro or dylib below: not host-neutral
++    assert_eq!(shared(&lib, false), None);
++    // no --target, another architecture, a linked output, the machine's CPU
++    assert_eq!(shared(&["--crate-type", "lib"], true), None);
++    assert_eq!(
++        shared(
++            &[
++                "--crate-type",
++                "lib",
++                "--target",
++                "x86_64-unknown-linux-gnu"
++            ],
++            true
++        ),
++        None
++    );
++    assert_eq!(
++        shared(
++            &[
++                "--crate-type",
++                "bin",
++                "--target",
++                "aarch64-unknown-linux-gnu"
++            ],
++            true
++        ),
++        None
++    );
++    let mut native = lib.to_vec();
++    native.extend_from_slice(&["-C", "target-cpu=native"]);
++    assert_eq!(shared(&native, true), None);
++    // a target without an installed standard library keeps the mark
++    assert_eq!(
++        shared(
++            &["--crate-type", "lib", "--target", "aarch64-unknown-freebsd"],
++            true
++        ),
++        None
++    );
++}

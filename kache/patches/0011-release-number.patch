@@ -421,7 +421,7 @@ index 338dc7bd..e69337a7 100644
  /// cache without changing how you run them.
  #[derive(Parser)]
 -#[command(name = "kache", version = VERSION, styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
-+#[command(name = "kache", version = VERSION, long_version = concat!(env!("CARGO_PKG_VERSION"), " (corbet build, upstream 2.5.1 + 18 patches)"), styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
++#[command(name = "kache", version = VERSION, long_version = concat!(env!("CARGO_PKG_VERSION"), " (corbet build, upstream 2.5.1 + 19 patches)"), styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
  pub(crate) struct Cli {
      /// Machine-readable JSON on stdout, on commands that support it
      #[arg(long, global = true)]

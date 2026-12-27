@@ -117,6 +117,7 @@ markers=(
   "gc: nothing may be removed, the index is not read through"
   "cannot be loaded from this environment"
   "host.v1:"
+  "cross_shared.v1:"
 )
 # Linux files carry every mark; the FreeBSD and macOS builds leave Linux-only code out, so they are held by the version line above.
 for target in "${targets[@]}"; do
