@@ -2,8 +2,8 @@
 # The files of a kache release, made by the release run (`cidr release build`, product `kache`): the third-party source
 # pinned in kache/upstream.toml (one exact commit), the patches of kache/patches applied in file name order, and the two
 # programs the fleet runs (`kache`, the client, and `kache-engine`), named <program>-v<version>-<target>, one pair per
-# Linux target of .ci/release-targets.sh (x86_64 and AArch64). The version and the output
-# directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
+# target of .ci/release-targets.sh (x86_64 and AArch64 Linux, AArch64 FreeBSD, x86_64 and AArch64 macOS). The version and
+# the output directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
 # and the patches carry their tests; the fleet's consumer checks the binary it deploys.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
@@ -61,7 +61,6 @@ for dir in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
 done
 # shellcheck source=release-targets.sh
 . "$root/.ci/release-targets.sh"
-targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl) # AArch64 FreeBSD follows once its full build is proven
 for target in "${targets[@]}"; do
   setup_target "$target"
   cargo build --locked --release --target "$target" --bin kache --bin kache-engine
@@ -85,6 +84,19 @@ for target in "${targets[@]}"; do
   fi
 done
 
+# macOS, Intel and Apple silicon: both programs in one mac-cross run; .ci/mac-check-kache.sh runs the Intel files on a Mac.
+printf 'schema = 1\nuniversal = false\n\n[[artifact]]\nname = "kache"\nbin = "kache"\n\n[[artifact]]\nname = "kache-engine"\nbin = "kache-engine"\n' >"$work/mac-cross.toml"
+mac_cross_build "$work/mac-cross.toml" "$work/mac"
+for target in "${apple_targets[@]}"; do
+  for bin in kache kache-engine; do
+    out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
+    install -m 0755 "$work/mac/$bin/$target/$bin" "$out"
+    check_target_file "$out" "$target"
+    if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $bin" >&2; exit 1; fi
+  done
+  grep -a -q -F -e "(corbet build, upstream $upstream_base + $patch_count patches)" "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" || { echo "the $target files do not name this release's patches" >&2; exit 1; }
+done
+
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
 # (0001 .. 0010 and 0012 .. 0017 in file name order; 0011 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
 markers=(
@@ -106,7 +118,7 @@ markers=(
   "cannot be loaded from this environment"
   "host.v1:"
 )
-# Linux files carry every mark; the FreeBSD build leaves Linux-only code out, so it is held by the version line above.
+# Linux files carry every mark; the FreeBSD and macOS builds leave Linux-only code out, so they are held by the version line above.
 for target in "${targets[@]}"; do
   case $target in *-linux-*) ;; *) continue ;; esac
   engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"

@@ -8,6 +8,7 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- kache `2.5.5`: the release also holds the macOS files (`x86_64-apple-darwin` and `aarch64-apple-darwin`, cross-built with mac-cross) and the AArch64 FreeBSD files.
 - `ccch` `0.1.2` and kache `2.5.4`: every release also holds the files for AArch64 Linux (static), those of `ccch` also for AArch64 FreeBSD, cross-built (`.ci/release-targets.sh`).
 - kache `2.5.4` (18 patches), patches 0013 to 0017, against clean-ups and start-ups that made builds wait:
   0013: on cgroup v2 a client finds its cgroup without reading `/proc/self/mountinfo`, which holds the kernel's mount lock.
