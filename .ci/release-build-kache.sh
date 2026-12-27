@@ -61,6 +61,15 @@ for dir in "$cargo_home"/registry/src/*/ "$cargo_home"/git/checkouts/; do
 done
 # shellcheck source=release-targets.sh
 . "$root/.ci/release-targets.sh"
+# The files of a pair that this machine cannot run are read instead: the engine names the release and its patches, the
+# client (which holds no patch line) the release number.
+check_target_release() { # triple
+  grep -a -q -F -e "(corbet build, upstream $upstream_base + $patch_count patches)" "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$1" || { echo "the $1 engine does not name this release's patches" >&2; exit 1; }
+  grep -a -q -F -e "$CIDR_RELEASE_VERSION" "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$1" || { echo "the $1 client does not name this release" >&2; exit 1; }
+}
+
+# Thin LTO instead of upstream's fat, for every target: 200 cache hits each took 31.8 ms with either, processor time +1.5 %, and one build 9 minutes instead of about 20.
+export CARGO_PROFILE_RELEASE_LTO=thin
 for target in "${targets[@]}"; do
   setup_target "$target"
   cargo build --locked --release --target "$target" --bin kache --bin kache-engine
@@ -80,7 +89,7 @@ for target in "${targets[@]}"; do
     actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
     [ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
   else
-    grep -a -q -F -e "(corbet build, upstream $upstream_base + $patch_count patches)" "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" || { echo "the $target files do not name this release's patches" >&2; exit 1; }
+    check_target_release "$target"
   fi
 done
 
@@ -94,7 +103,7 @@ for target in "${apple_targets[@]}"; do
     check_target_file "$out" "$target"
     if grep -a -q -E "$work|$cargo_home|$sysroot" "$out"; then echo "a build path is left in $bin" >&2; exit 1; fi
   done
-  grep -a -q -F -e "(corbet build, upstream $upstream_base + $patch_count patches)" "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" || { echo "the $target files do not name this release's patches" >&2; exit 1; }
+  check_target_release "$target"
 done
 
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
