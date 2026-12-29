@@ -8,6 +8,10 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- kache `2.5.6` (21 patches), patches 0020 and 0021, both unchanged from upstream v2.6.0, against clean-ups that stopped every build (archlxc 2026-12-29: `gc.lock` held for 25 minutes, 0 entries removed, no compiler ran for 19 of them):
+  0020: handing over an upload no longer waits for `gc.lock`; a sweep looks for a waiting upload right before it removes an entry instead.
+  0021: a sweep counts only the time it really holds the index lock, so it no longer pauses after nearly every removal.
+  Keys and store are unchanged: a 2.5.6 and an older 2.5.x may share one store. The older one still waits.
 - kache `2.5.5` (19 patches), patch 0019: an AArch64 rlib built with `--target` from a registry crate with no build script or proc macro has one key on every host, so what an x86_64 machine cross-compiles is a hit on an AArch64 one. The target's `core` and `std` are part of that key.
 - kache `2.5.5`: the release also holds the macOS files (`x86_64-apple-darwin` and `aarch64-apple-darwin`, cross-built with mac-cross) and the AArch64 FreeBSD files. The Apple-processor (`aarch64-apple-darwin`) files are built but have not been run. All kache files are built with thin LTO.
 - `ccch` `0.1.2` and kache `2.5.4`: every release also holds the files for AArch64 Linux (static), those of `ccch` also for AArch64 FreeBSD, cross-built (`.ci/release-targets.sh`).

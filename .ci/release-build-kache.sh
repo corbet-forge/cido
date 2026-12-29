@@ -109,7 +109,7 @@ for target in "${apple_targets[@]}"; do
 done
 
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0010 and 0012 .. 0017 in file name order; 0011 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
+# (0001 .. 0010 and 0012 .. 0020 in file name order; 0011 only sets the release number, 0021 adds no string; the fleet's own check of the deployed binary looks for the first three).
 markers=(
   "rust-lld/rustc"
   "linux-crt-placements-v3"
@@ -129,6 +129,7 @@ markers=(
   "cannot be loaded from this environment"
   "host.v1:"
   "cross_shared.v1:"
+  "more uploads wanted than intents written"
 )
 # Linux files carry every mark; the FreeBSD and macOS builds leave Linux-only code out, so they are held by the version line above.
 for target in "${targets[@]}"; do
