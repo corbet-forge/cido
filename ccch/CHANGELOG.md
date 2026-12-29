@@ -8,6 +8,8 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- kache `2.5.7` (22 patches), patch 0022: below its free-space floor kache removes entries again. The five seconds a run may spend on removing were counted from before the store was read and ranked; on a large store that alone took 209 s and 252 s, so every run ended with 0 entries removed and the disk ran full (2026-12-29). The time now counts from the first removal, and removing may take as long as the ranking did.
+  Keys and store are unchanged. kache's whole test suite now runs before each release (check `kache-suite`).
 - kache `2.5.6` (21 patches), patches 0020 and 0021, both unchanged from upstream v2.6.0, against clean-ups that stopped every build (archlxc 2026-12-29: `gc.lock` held for 25 minutes, 0 entries removed, no compiler ran for 19 of them):
   0020: handing over an upload no longer waits for `gc.lock`; a sweep looks for a waiting upload right before it removes an entry instead.
   0021: a sweep counts only the time it really holds the index lock, so it no longer pauses after nearly every removal.

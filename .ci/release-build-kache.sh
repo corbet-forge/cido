@@ -3,20 +3,15 @@
 # pinned in kache/upstream.toml (one exact commit), the patches of kache/patches applied in file name order, and the two
 # programs the fleet runs (`kache`, the client, and `kache-engine`), named <program>-v<version>-<target>, one pair per
 # target of .ci/release-targets.sh (x86_64 and AArch64 Linux, AArch64 FreeBSD, x86_64 and AArch64 macOS). The version and
-# the output directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
-# and the patches carry their tests; the fleet's consumer checks the binary it deploys.
+# the output directory come from the release run; promotion adds SHA256SUMS. The whole test suite
+# with the patches ran on the commit itself (.ci/test-kache.sh, check kache-suite); the fleet's consumer checks the binary it deploys.
 set -euo pipefail
 : "${CIDR_RELEASE_DIR:?run by cidr release build}"
 : "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 root=$(git rev-parse --show-toplevel)
 
-# The pins: plain `key = "value"` lines.
-pin() { sed -n "s/^$2 = \"\\(.*\\)\"\$/\\1/p" "$root/kache/$1" | head -n 1; }
-repository=$(pin upstream.toml repository)
-commit=$(pin upstream.toml commit)
-tag=$(pin upstream.toml tag)
-package_version=$(pin pyproject.toml version)
-[ -n "$repository" ] && [ -n "$commit" ] && [ -n "$tag" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
+# shellcheck source=kache-source.sh
+. "$root/.ci/kache-source.sh"
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # The release number is upstream's major.minor plus our patch counter (2.5.2 = upstream 2.5.1, the pinned tag, with patches);
 # upstream publishes third digits of its own (v2.3.1, v2.5.1), so the number alone does not say which
@@ -29,25 +24,8 @@ expected_marker="kache $CIDR_RELEASE_VERSION (corbet build, upstream $upstream_b
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Upstream at exactly the pinned commit: a fetch by commit, then the commit is read back (a branch or a tag is never trusted).
 src="$work/src"
-git init -q "$src"
-git -C "$src" fetch -q --depth 1 "$repository" "$commit"
-git -C "$src" checkout -q --detach FETCH_HEAD
-[ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "the fetched source is not $commit" >&2; exit 1; }
-upstream_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml" | head -n 1)
-[ "v$upstream_version" = "$tag" ] || { echo "the pinned source says $upstream_version, kache/upstream.toml pins $tag" >&2; exit 1; }
-
-# Our patches, in order; each one must apply to the tree the previous ones left.
-patches=("$root"/kache/patches/*.patch)
-[ -e "${patches[0]}" ] || { echo "kache/patches holds no patch" >&2; exit 1; }
-for patch in "${patches[@]}"; do
-  git -C "$src" apply --whitespace=nowarn "$patch" || { echo "cannot apply $(basename "$patch")" >&2; exit 1; }
-done
-
-# Upstream pins one exact compiler for its own CI; a release uses the toolchain of this run (any stable at or above the
-# crate's rust-version), and upstream's `warnings = "deny"` must not turn a newer compiler's new lint into a failed release.
-rm -f "$src/rust-toolchain.toml"
+kache_source "$src"
 cd "$src"
 export CARGO_TARGET_DIR="$work/target"
 
@@ -109,7 +87,7 @@ for target in "${apple_targets[@]}"; do
 done
 
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0010 and 0012 .. 0020 in file name order; 0011 only sets the release number, 0021 adds no string; the fleet's own check of the deployed binary looks for the first three).
+# (0001 .. 0010 and 0012 .. 0020 in file name order; 0011 only sets the release number, 0021 and 0022 add no string; the fleet's own check of the deployed binary looks for the first three).
 markers=(
   "rust-lld/rustc"
   "linux-crt-placements-v3"

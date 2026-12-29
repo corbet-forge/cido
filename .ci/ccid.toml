@@ -15,7 +15,7 @@ workspace = true
 
 [checks.release-hook-syntax]
 kind = "commands"
-commands = [["bash", "-n", ".ci/release-build-celler.sh"], ["bash", "-n", ".ci/release-build-cellertools.sh"], ["bash", "-n", ".ci/release-build-kache.sh"], ["bash", "-n", ".ci/release-build-ccch.sh"]]
+commands = [["bash", "-n", ".ci/release-build-celler.sh"], ["bash", "-n", ".ci/release-build-cellertools.sh"], ["bash", "-n", ".ci/release-build-kache.sh"], ["bash", "-n", ".ci/kache-source.sh"], ["bash", "-n", ".ci/test-kache.sh"], ["bash", "-n", ".ci/release-build-ccch.sh"]]
 
 # The offline tests of the shell wrappers in ccch/contrib (stub programs and loopback listeners, no cache needed; bash and python3):
 # the compile-cache wrapper, the wasm-pack cache pre-seed wrapper and the kache wrappers.
@@ -31,10 +31,15 @@ commands = [["bash", "ccch/contrib/wasm-pack-seed/wasm-pack-seed.test.sh"]]
 kind = "commands"
 commands = [["bash", "ccch/contrib/kache/kache-wrappers.test.sh"]]
 
+# kache's whole test suite with our patches, once per kache release: it does nothing once the version named in kache/pyproject.toml is released.
+[checks.kache-suite]
+kind = "commands"
+commands = [["bash", ".ci/test-kache.sh"]]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["test", "release-hook-syntax", "sccache-corbet", "wasm-pack-seed", "kache-wrappers"]
+checks = ["test", "release-hook-syntax", "sccache-corbet", "wasm-pack-seed", "kache-wrappers", "kache-suite"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 

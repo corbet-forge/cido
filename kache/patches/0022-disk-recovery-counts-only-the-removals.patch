@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:45:00 +0100
+Subject: [PATCH] disk recovery: the budget counts the removals, not the ranking
+
+Below its free-space floor kache removes entries for at most WRITE_BUDGET (5 s)
+every INTERVAL (300 s). The clock of those five seconds started before the store
+was read and ranked. On a large store and a full disk that alone took 209 s and
+252 s (646 GiB, 29 December 2026), so the first question before the first
+removal already found the budget spent, and every run ended with 0 entries
+removed. The disk ran full although the floor was set.
+
+The clock now starts with the first question after the ranking, and the
+removals may take as long as the ranking did, at least WRITE_BUDGET. Five
+seconds alone would remove some 200 entries of about 2 MB: half a GB for four
+minutes of ranking, less than a busy store takes in meanwhile. Builds do not
+wait for it, a sweep lets them at the index between its slices (0013 to 0017,
+0021). The run still ends as soon as the disk is above the floor.
+
+Not fixed upstream as of f5352a4 (29 December 2026, after v2.6.1); the file is
+the same there, so the patch fits v2.6.1 as well.
+
+---
+diff --git a/src/disk_recovery.rs b/src/disk_recovery.rs
+index c96855a..97fbcb4 100644
+--- a/src/disk_recovery.rs
++++ b/src/disk_recovery.rs
+@@ -46,8 +46,40 @@ fn below_floor(floor: u64, usage: Option<VolumeUsage>) -> bool {
+     usage.is_some_and(|usage| floor <= usage.total && usage.free < floor)
+ }
+ 
+-fn keep_recovering(floor: u64, elapsed: Duration, usage: Option<VolumeUsage>) -> bool {
+-    elapsed < WRITE_BUDGET && below_floor(floor, usage)
++fn keep_recovering(
++    floor: u64,
++    elapsed: Duration,
++    budget: Duration,
++    usage: Option<VolumeUsage>,
++) -> bool {
++    elapsed < budget && below_floor(floor, usage)
++}
++
++/// The question the store asks once before it reads and ranks its entries and
++/// then before every removal: stop here?
++///
++/// The budget bounds the removals only, so its clock starts with the first
++/// question after the ranking. Ranking a large store takes minutes (209 s and
++/// 252 s for 646 GiB on a full disk); counted in, the budget was gone before
++/// the first removal, and every recovery ended with nothing removed.
++///
++/// The removals may take as long as the ranking did, and at least
++/// `WRITE_BUDGET`: five seconds remove some 200 entries, about half a GB, too
++/// little for minutes of ranking and less than a busy store takes in
++/// meanwhile. Builds do not wait for it: a sweep lets them at the index
++/// between its slices.
++fn stop_removing(floor: u64, usage: impl Fn() -> Option<VolumeUsage>) -> impl FnMut() -> bool {
++    let mut asked_first: Option<Instant> = None;
++    let mut removals: Option<(Instant, Duration)> = None;
++    move || {
++        let Some(ranking_since) = asked_first else {
++            asked_first = Some(Instant::now());
++            return !below_floor(floor, usage());
++        };
++        let (since, budget) = *removals
++            .get_or_insert_with(|| (Instant::now(), ranking_since.elapsed().max(WRITE_BUDGET)));
++        !keep_recovering(floor, since.elapsed(), budget, usage())
++    }
+ }
+ 
+ /// Cheap check shared by wrappers and collectors. An unreadable timestamp
+@@ -103,13 +135,10 @@ fn recover_with(config: &Config, record: impl FnOnce(&Path, u64) -> Result<()>)
+         unrecorded().insert(config.cache_dir.clone(), now);
+     }
+     let started = Instant::now();
+-    let mut stats = store.evict_for_disk_pressure(|| {
+-        !keep_recovering(
+-            config.auto_recover_min_free_bytes,
+-            started.elapsed(),
+-            kache_fs::volume_usage(&config.cache_dir),
+-        )
+-    })?;
++    let mut stats = store
++        .evict_for_disk_pressure(stop_removing(config.auto_recover_min_free_bytes, || {
++            kache_fs::volume_usage(&config.cache_dir)
++        }))?;
+     stats.duration_ms = started.elapsed().as_millis() as u64;
+     crate::report::record_gc_run(
+         config,
+@@ -165,10 +194,20 @@ mod tests {
+             total: 100,
+             free: 10,
+         });
+-        assert!(keep_recovering(11, Duration::from_secs(4), pressure));
+-        assert!(!keep_recovering(11, Duration::from_secs(5), pressure));
+-        assert!(!keep_recovering(11, Duration::ZERO, None));
+-        assert!(!keep_recovering(10, Duration::ZERO, pressure));
++        assert!(keep_recovering(
++            11,
++            Duration::from_secs(4),
++            WRITE_BUDGET,
++            pressure
++        ));
++        assert!(!keep_recovering(
++            11,
++            Duration::from_secs(5),
++            WRITE_BUDGET,
++            pressure
++        ));
++        assert!(!keep_recovering(11, Duration::ZERO, WRITE_BUDGET, None));
++        assert!(!keep_recovering(10, Duration::ZERO, WRITE_BUDGET, pressure));
+     }
+ 
+     #[test]
+@@ -221,6 +260,58 @@ mod tests {
+         store.set_last_accessed_for_test(key, "-1 hour");
+     }
+ 
++    /// A store so large that ranking it outlasts the budget still gives back
++    /// space: the time before the first removal does not count.
++    #[test]
++    #[cfg(unix)]
++    fn a_ranking_longer_than_the_budget_still_removes_entries() {
++        let dir = tempfile::tempdir().unwrap();
++        let config = crate::test_support::test_config(dir.path().join("cache"));
++        let store = Store::open(&config).unwrap();
++        put_evictable(&store, dir.path(), "old");
++        let full = Some(VolumeUsage {
++            total: 1000,
++            free: 10,
++        });
++        let mut stop = stop_removing(100, || full);
++        let mut questions = 0;
++        let stats = store
++            .evict_for_disk_pressure(|| {
++                questions += 1;
++                let stop = stop();
++                if questions == 1 {
++                    // Stands for the ranking, which follows this question.
++                    std::thread::sleep(WRITE_BUDGET + Duration::from_millis(200));
++                }
++                stop
++            })
++            .unwrap();
++        assert_eq!(stats.entries_evicted, 1);
++        assert!(!store.contains("old"));
++    }
++
++    #[test]
++    fn the_budget_ends_the_removals_and_a_free_disk_ends_them_at_once() {
++        let full = Some(VolumeUsage {
++            total: 1000,
++            free: 10,
++        });
++        let mut stop = stop_removing(100, || full);
++        assert!(!stop(), "before the ranking");
++        std::thread::sleep(WRITE_BUDGET + Duration::from_secs(1));
++        assert!(!stop(), "the first removal");
++        std::thread::sleep(WRITE_BUDGET);
++        assert!(!stop(), "the removals may take as long as the ranking did");
++        std::thread::sleep(Duration::from_millis(1500));
++        assert!(stop(), "the budget is used up");
++        let free = Some(VolumeUsage {
++            total: 1000,
++            free: 100,
++        });
++        assert!(stop_removing(100, || free)());
++        assert!(stop_removing(100, || None)());
++    }
++
+     #[test]
+     #[cfg(unix)]
+     fn a_full_disk_that_refuses_the_timestamp_still_recovers_once_an_interval() {
