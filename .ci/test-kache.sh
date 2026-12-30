@@ -69,12 +69,31 @@ leave_out() { echo "left out here, $1: ${*:2}"; for name in "${@:2}"; do skip+=(
 [ -z "$("${clean[@]}" bash -i -c : 2>/dev/null)" ] || leave_out "an interactive bash prints a greeting" \
   init_completions::tests::the_bash_block_parses_in_posix_sh_and_sources_only_under_bash
 case "$(stat -f -c %T "$scratch")" in tmpfs | zfs) leave_out "this filesystem's pages cannot be dropped" index_residency::tests::evicted_pages_are_read_back ;; esac
-# Red on upstream's own v2.5.1 too, without any patch of ours, on two different machines (2026-12-29). The first two belong to
-# `trust_daemon_execution`, which none of our machines turns on. With another pin they run again.
-[ "$tag" != v2.5.1 ] || leave_out "red in the original $tag as well" \
+# Red on upstream's own v2.6.1 too, without any patch of ours (2026-12-30, side by side on archlxc). The first two belong to
+# `trust_daemon_execution` (they were red on v2.5.1 as well), the third to KACHE_DAEMON_PUBLISH; none of our machines turns on
+# either. With another pin they run again.
+[ "$tag" != v2.6.1 ] || leave_out "red in the original $tag as well" \
   trusted_linux_frontend_keeps_native_children_and_reports_execution_separately \
   killing_a_client_stops_its_native_compiler \
-  units_that_bake_an_empty_out_dir_hit_in_another_checkout
+  deferred_cc_reuses_setup_and_still_invalidates_changed_headers
+
+# One test holds that two links of the same proc macro give the same bytes on Linux. That is a property of the machine's linker,
+# not of kache, so it is asked here; where it does not hold the log says what differs.
+relinks_alike() {
+  local d=$work/relink n
+  mkdir "$d"
+  printf 'extern crate proc_macro;\n#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "42".parse().unwrap() }\n' >"$d/pm.rs"
+  for n in 1 2 3; do
+    (cd "$d" && "${clean[@]}" rustc --crate-type=proc-macro --crate-name=pm --edition=2021 -Cdebuginfo=2 --out-dir "$d/out" "$d/pm.rs") || return 0
+    cp "$d/out/libpm.so" "$d/$n.so"
+  done
+  if cmp -s "$d/1.so" "$d/2.so" && cmp -s "$d/2.so" "$d/3.so"; then return 0; fi
+  echo "two links of one proc macro differ here, in $(cmp -l "$d/1.so" "$d/2.so" 2>/dev/null | wc -l) bytes (1 to 2) and $(cmp -l "$d/2.so" "$d/3.so" 2>/dev/null | wc -l) (2 to 3):"
+  diff <(strings -a "$d/1.so") <(strings -a "$d/2.so") | head -n 20 || true
+  return 1
+}
+relinks_alike || leave_out "this machine's linker does not give the same bytes twice" \
+  cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key
 
 failed=0
 for name in "${apart[@]}"; do skip+=(--skip "$name"); done
