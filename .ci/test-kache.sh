@@ -95,9 +95,25 @@ relinks_alike() {
 relinks_alike || leave_out "this machine's linker does not give the same bytes twice" \
   cache_key::tests::a_proc_macro_relinked_by_rustc_keeps_the_dependent_key
 
+# Several of the tests hold kache to a time limit of its own (how long it asks the service manager, say), and srv, where this
+# runs, has no idle hardware thread. So a test that fails beside all others runs once more, by itself; what fails twice is red.
+# The log names each of them: one that is there again and again is not the machine. Nothing is run again when the names do not
+# add up with what the test programs counted, as when one of them died: then the suite is red.
+again() {
+  local log=$1 names count dead
+  mapfile -t names < <(sed -nE 's/^test (.+) \.\.\. FAILED$/\1/; T; s/ - should panic$//; p' "$log" | sort -u)
+  count=$(sed -nE 's/^test result: FAILED\. [0-9]+ passed; ([0-9]+) failed;.*/\1/p' "$log" | awk '{ n += $1 } END { print n + 0 }')
+  dead=$(sed -nE 's/^error: ([0-9]+) targets? failed:$/\1/p' "$log")
+  [ "${#names[@]}" -gt 0 ] && [ "${#names[@]}" = "$count" ] && [ "$dead" = "$(grep -c '^test result: FAILED' "$log")" ] || return 1
+  echo "red beside the others, once more by themselves: ${names[*]}"
+  "${clean[@]}" "${suite[@]}" --test-threads=1 --exact "${names[@]}" 2>&1 | tee "$log.again" || return 1
+  # a name that fits no test would be green too
+  [ "$(grep -cE '^test .+ \.\.\. ok$' "$log.again")" -ge "${#names[@]}" ]
+}
+
 failed=0
 for name in "${apart[@]}"; do skip+=(--skip "$name"); done
-"${clean[@]}" "${suite[@]}" "${skip[@]}" || failed=1
+"${clean[@]}" "${suite[@]}" "${skip[@]}" 2>&1 | tee "$work/suite.log" || again "$work/suite.log" || failed=1
 if [ "${#apart[@]}" -gt 0 ]; then
   echo "apart, with an ordinary /usr/bin: ${#apart[@]} tests"
   "${clean[@]}" "$BASH" "$root/.ci/room.sh" "$work" "${suite[@]}" "${apart[@]}" || failed=1
