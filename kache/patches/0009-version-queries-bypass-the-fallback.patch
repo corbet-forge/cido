@@ -1,8 +1,8 @@
 diff --git a/src/wrapper.rs b/src/wrapper.rs
-index a1d444d6..201f7592 100644
+index e368e873..2ca90db9 100644
 --- a/src/wrapper.rs
 +++ b/src/wrapper.rs
-@@ -2934,7 +2934,7 @@ fn cc_passthrough_impl(
+@@ -2949,7 +2949,7 @@ fn cc_passthrough_impl(
      // kache's C/C++ coverage is narrower than its rustc support, so
      // the fallback is most valuable on this path. Falls through to a
      // direct compilation if the fallback fails.
@@ -11,7 +11,7 @@ index a1d444d6..201f7592 100644
          && !force_direct
          && !parsed.requires_compiler_output_semantics()
      {
-@@ -8651,6 +8651,25 @@ fn handle_response_file_error(
+@@ -8875,6 +8875,25 @@ fn handle_response_file_error(
      Ok(None)
  }
  
@@ -37,7 +37,7 @@ index a1d444d6..201f7592 100644
  /// Run a rustc passthrough with an already-decided argument vector.
  ///
  /// Explicit preservation may supply an already-isolated argument vector.
-@@ -8661,6 +8680,7 @@ fn passthrough_args(
+@@ -8885,6 +8904,7 @@ fn passthrough_args(
      compiler_args: &[String],
      incremental_preserved: bool,
  ) -> Result<PassthroughOutput> {
@@ -46,12 +46,12 @@ index a1d444d6..201f7592 100644
      let stripped_incremental = stripped_incremental_count(args, compiler_args);
      if incremental_preserved {
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index 2c338ad0..758100d4 100644
+index a1a0b291..8635bbf6 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -14931,3 +14931,159 @@ fn only_a_registry_package_names_its_version_for_eviction() {
-     );
-     assert_eq!(registry_package(&unnamed), None);
+@@ -15626,3 +15626,159 @@ fn only_an_automatic_donor_search_reads_the_seed_store() {
+     assert!(!reads_seed_store(false, false));
+     assert!(!reads_seed_store(false, true));
  }
 +
 +/// One process-wide lock for the stub executables of the version-query tests.

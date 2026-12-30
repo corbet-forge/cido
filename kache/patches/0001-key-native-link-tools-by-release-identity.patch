@@ -23,19 +23,15 @@ Tests: bundled lld with ELF or wrapper bytes keys the same; a new rustc
 release re-keys; a same-release rebuild does not; a rewriting driver keys
 Wild and ignores the gcc-ld file.
 ---
- src/cache_key.rs       |  84 +++++++++++++++++++++++++++++-
- src/cache_key/tests.rs | 137 ++++++++++++++++++++++++++++++++++++++++++++++---
- src/native_link_key.rs |   4 +-
- 3 files changed, 216 insertions(+), 9 deletions(-)
 
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index a19ec393..d3dbbe27 100644
+index 2d6841b8..51c28bbc 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -5068,7 +5068,16 @@ fn compute_key_into(
+@@ -5448,7 +5448,16 @@ fn compute_key_into(
              let memo_dir = crate::config::probe_memo_dir_for(invocation)?;
-             let linker =
-                 native_linker_for(args, rustc_version, driver, Some(&memo_dir), invocation)?;
+             let memo = Some((memo_dir.as_path(), &search));
+             let linker = native_linker_for(args, rustc_version, driver, memo, invocation)?;
 -            file_hasher.hash(&linker)
 +            // Name the linker by the release it belongs to, never by its file
 +            // bytes: the same upstream `rust-lld` is an ELF binary under
@@ -50,7 +46,7 @@ index a19ec393..d3dbbe27 100644
          },
          |sdkroot| match crate::native_link_key::sdk_identity_for_invocation(sdkroot, invocation)? {
              Some(identity) => native_macos_link_identity_for(
-@@ -13221,6 +13230,79 @@ fn bundled_gcc_ld_dir(
+@@ -14172,6 +14181,79 @@ fn bundled_gcc_ld_dir(
      dir.join("ld.lld").is_file().then_some(dir)
  }
  
@@ -131,10 +127,10 @@ index a19ec393..d3dbbe27 100644
  #[cfg(all(test, unix))]
  fn get_linker_identity(args: &RustcArgs) -> Option<String> {
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index 79cadd7c..c0c2beeb 100644
+index ee047e6e..1e4ed63a 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -776,8 +776,9 @@ fn rustcs_bundled_lld_is_the_linker_when_rustc_defaults_to_it() {
+@@ -854,8 +854,9 @@ fn rustcs_bundled_lld_is_the_linker_when_rustc_defaults_to_it() {
      );
  }
  
@@ -146,7 +142,7 @@ index 79cadd7c..c0c2beeb 100644
  #[cfg(unix)]
  #[test]
  fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
-@@ -790,7 +791,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+@@ -868,7 +869,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
          &driver,
          "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in -print-prog-name=*) echo \"${arg#-print-prog-name=}\" ;; esac; done\n",
      );
@@ -155,7 +151,7 @@ index 79cadd7c..c0c2beeb 100644
      let env = InvocationEnv::from_parts([("PATH", &bin)], Some(root.clone()), None, root.clone());
      let args = RustcArgs::parse_for(
          &[
-@@ -807,7 +808,6 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+@@ -885,7 +886,6 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
      )
      .unwrap();
      let memo = root.join("probes");
@@ -163,16 +159,16 @@ index 79cadd7c..c0c2beeb 100644
      let key = || {
          let mut fold = blake3::Hasher::new();
          fold_native_link_runtime_identity_for(
-@@ -824,7 +824,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
-             },
-             |driver, rustc_version| {
-                 let linker = native_linker_for(&args, rustc_version, driver, Some(&memo), &env)?;
+@@ -904,7 +904,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+                 let search = Default::default();
+                 let memo = Some((memo.as_path(), &search));
+                 let linker = native_linker_for(&args, rustc_version, driver, memo, &env)?;
 -                hasher.hash(&linker)
 +                linker_release_identity_for(&linker, None, rustc_version, &env)
              },
              |_| unreachable!("linux fold must not probe the macOS SDK"),
              &KeyEnv::default(),
-@@ -835,7 +835,17 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+@@ -915,7 +915,17 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
      };
      let old = key();
      assert_eq!(key(), old);
@@ -191,7 +187,7 @@ index 79cadd7c..c0c2beeb 100644
      assert_ne!(key(), old, "an upgraded linker must re-key the link");
  }
  
-@@ -1087,6 +1097,121 @@ fn a_macos_bin_keys_a_linker_wrapper_by_its_bytes() {
+@@ -1533,6 +1543,121 @@ fn a_macos_bin_keys_a_linker_wrapper_by_its_bytes() {
      );
  }
  
@@ -313,18 +309,3 @@ index 79cadd7c..c0c2beeb 100644
  #[test]
  fn cross_target_and_library_outputs_place_no_linker() {
      for args in [
-diff --git a/src/native_link_key.rs b/src/native_link_key.rs
-index f0fec04a..09544f60 100644
---- a/src/native_link_key.rs
-+++ b/src/native_link_key.rs
-@@ -569,8 +569,8 @@ pub(crate) fn linker_banner(linker: &Path, env: &InvocationEnv) -> Option<String
- /// directory the search could look in (the driver's program directories,
- /// each `-B` directory, every PATH entry, the placed linker's directory)
- /// and the linker's name inside each of them must look as they did. See
--/// [`location_stamp`]. The caller hashes the placed file's content on every
--/// call. A linker given by path needs no driver and is not memoised.
-+/// [`location_stamp`]. The caller probes the placed linker's release
-+/// identity on every call. A linker given by path needs no driver and is not memoised.
- pub(crate) fn place_linker_memoized_for(
-     memo_dir: &Path,
-     driver: &Path,

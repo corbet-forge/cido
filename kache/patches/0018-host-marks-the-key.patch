@@ -12,17 +12,12 @@ wrapped compiler's host, a C, C++ or nvcc unit the platform this program runs
 on. x86_64-unknown-linux-gnu folds nothing, so its keys and the entries already
 stored stay.
 ---
- src/cache_key.rs       | 39 ++++++++++++++++++++++++++++++++++++++
- src/cache_key/tests.rs | 43 ++++++++++++++++++++++++++++++++++++++++++
- src/compiler/cc.rs     |  2 ++
- src/compiler/nvcc.rs   |  1 +
- 4 files changed, 85 insertions(+)
 
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index 40fa173..732c3db 100644
+index 51c28bbc..85b5db7e 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -2218,6 +2218,44 @@ fn hash_rustc_version_for_unit<H: KeyFold>(
+@@ -2357,6 +2357,44 @@ fn hash_rustc_version_for_unit<H: KeyFold>(
      }
  }
  
@@ -67,7 +62,7 @@ index 40fa173..732c3db 100644
  /// `(drop host line, fold host_neutral_sources.v2)`. The namespace stays when
  /// remaps were already applied, even if this key does not drop the host line.
  pub(crate) fn host_neutral_version_flags(neutral: bool, provisional_remaps: bool) -> (bool, bool) {
-@@ -4212,6 +4250,7 @@ fn compute_key_into(
+@@ -4503,6 +4541,7 @@ fn compute_key_into(
          publish_host_neutral_decision(args, remap_set);
      }
      hash_rustc_version_for_unit(&mut hasher, &rustc_version, drop_host, namespace);
@@ -76,12 +71,12 @@ index 40fa173..732c3db 100644
          "[key:{}] rustc_version={}",
          crate_name,
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index 6767d14..a3e34ed 100644
+index 1e4ed63a..02470135 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -25380,3 +25380,46 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
-         blake3::hash(b"firstloose-1bothloose-2trailer")
-     );
+@@ -27838,3 +27838,46 @@ fn the_invocation_start_is_known_once_the_guard_is_armed() {
+     hasher.arm_too_new_guard(100, 30);
+     assert_eq!(hasher.invocation_start_ns(), Some(70));
  }
 +
 +#[test]
@@ -127,10 +122,10 @@ index 6767d14..a3e34ed 100644
 +    assert_eq!(platform_keys.len(), 4);
 +}
 diff --git a/src/compiler/cc.rs b/src/compiler/cc.rs
-index 71c6d09..943a3ed 100644
+index b2dc7bd7..38b1a792 100644
 --- a/src/compiler/cc.rs
 +++ b/src/compiler/cc.rs
-@@ -8686,6 +8686,7 @@ impl CcCompiler {
+@@ -9956,6 +9956,7 @@ impl CcCompiler {
      fn cache_key_for_link(&self, parsed: &CcArgs, ctx: &KeyCtx<'_, '_>) -> Result<String> {
          let mut hasher = blake3::Hasher::new();
          hasher.update(b"cc_link_key_version:2\n");
@@ -138,7 +133,7 @@ index 71c6d09..943a3ed 100644
          hasher.update(CC_ARTIFACT_SCHEMA);
          let program_name = Path::new(&parsed.program)
              .file_name()
-@@ -9404,6 +9405,7 @@ impl CcCompiler {
+@@ -10780,6 +10781,7 @@ impl CcCompiler {
          hasher.update(b"arch:");
          hasher.update(arch.as_bytes());
          hasher.update(b"\n");
@@ -147,7 +142,7 @@ index 71c6d09..943a3ed 100644
              target: "kache::cache_key",
              "[key:{}] arch={}",
 diff --git a/src/compiler/nvcc.rs b/src/compiler/nvcc.rs
-index 28d2d32..daa2ef7 100644
+index fab9c37f..b11428bf 100644
 --- a/src/compiler/nvcc.rs
 +++ b/src/compiler/nvcc.rs
 @@ -1186,6 +1186,7 @@ impl Compiler for NvccCompiler {

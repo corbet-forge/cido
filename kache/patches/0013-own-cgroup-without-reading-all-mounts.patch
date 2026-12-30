@@ -13,13 +13,9 @@ memory.pressure can be read there; cgroup v1 and sandboxes with another view
 still go through mountinfo. The ZFS pool lookup of a clone across datasets
 reads the mounts once for both datasets instead of once for each.
 ---
- crates/kache-fs/src/xdev.rs | 11 +++--
- src/scheduler.rs            | 97 ++++++++++++++++++++++++++++++++++++-
- src/scheduler/pressure.rs   |  3 +-
- 3 files changed, 105 insertions(+), 6 deletions(-)
 
 diff --git a/crates/kache-fs/src/xdev.rs b/crates/kache-fs/src/xdev.rs
-index 8219166..a347ff1 100644
+index 82191664..a347ff19 100644
 --- a/crates/kache-fs/src/xdev.rs
 +++ b/crates/kache-fs/src/xdev.rs
 @@ -148,7 +148,10 @@ impl Detect for System {
@@ -48,10 +44,10 @@ index 8219166..a347ff1 100644
  
  fn bclone_enabled() -> bool {
 diff --git a/src/scheduler.rs b/src/scheduler.rs
-index 7153a24..9c626b1 100644
+index e26466c2..f7cf5115 100644
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
-@@ -2034,8 +2034,9 @@ impl ResourceSnapshot {
+@@ -2183,8 +2183,9 @@ impl ResourceSnapshot {
      pub(crate) fn discover() -> Self {
          #[cfg(target_os = "linux")]
          {
@@ -62,7 +58,7 @@ index 7153a24..9c626b1 100644
                  Path::new("/proc/self/mountinfo"),
              ))
          }
-@@ -2123,6 +2124,43 @@ impl ResourceDomain {
+@@ -2272,6 +2273,43 @@ impl ResourceDomain {
          Self::from_proc_text(&cgroup, &mountinfo)
      }
  
@@ -106,7 +102,7 @@ index 7153a24..9c626b1 100644
      /// Construct a domain from proc-style contents.
      #[cfg(any(test, target_os = "linux"))]
      pub(crate) fn from_proc_text(cgroup: &str, mountinfo: &str) -> Option<Self> {
-@@ -3297,6 +3335,63 @@ mod tests {
+@@ -3541,6 +3579,63 @@ mod tests {
          assert_eq!(decode_mountinfo_field(r"/bad\xyz"), None);
      }
  
@@ -171,10 +167,10 @@ index 7153a24..9c626b1 100644
      #[test]
      fn resource_domain_resolves_mount_root_and_injected_files() {
 diff --git a/src/scheduler/pressure.rs b/src/scheduler/pressure.rs
-index d26f6fd..7d750f3 100644
+index cb0ed3ee..e84d0969 100644
 --- a/src/scheduler/pressure.rs
 +++ b/src/scheduler/pressure.rs
-@@ -352,8 +352,9 @@ fn read_level() -> Level {
+@@ -400,8 +400,9 @@ fn read_level() -> Level {
      use std::sync::OnceLock;
      static CGROUP: OnceLock<Option<PathBuf>> = OnceLock::new();
      let cgroup = CGROUP.get_or_init(|| {
@@ -185,6 +181,3 @@ index d26f6fd..7d750f3 100644
              Path::new("/proc/self/mountinfo"),
          )
          .map(|domain| domain.current.join("memory.pressure"))
--- 
-2.56.1
-

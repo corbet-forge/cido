@@ -11,11 +11,12 @@ script, proc macro or dylib extern, no CPU taken from the building machine)
 folds, instead of the mark, the content of the target's core and std, so a
 rebuilt toolchain does not share with the official one.
 ---
+
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index 732c3db..6929219 100644
+index 85b5db7e..fa2bf285 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -2241,6 +2241,48 @@ pub(crate) fn platform_mark(arch: &str, os: &str) -> Option<String> {
+@@ -2380,6 +2380,48 @@ pub(crate) fn platform_mark(arch: &str, os: &str) -> Option<String> {
      (arch != "x86_64" || os != "linux").then(|| format!("{arch}-{os}"))
  }
  
@@ -64,7 +65,7 @@ index 732c3db..6929219 100644
  /// Folds [`platform_mark`] of this program into a C, C++ or nvcc key.
  pub(crate) fn fold_platform_mark(hasher: &mut blake3::Hasher) {
      fold_host_mark(
-@@ -4250,7 +4292,25 @@ fn compute_key_into(
+@@ -4541,7 +4583,25 @@ fn compute_key_into(
          publish_host_neutral_decision(args, remap_set);
      }
      hash_rustc_version_for_unit(&mut hasher, &rustc_version, drop_host, namespace);
@@ -92,10 +93,10 @@ index 732c3db..6929219 100644
          "[key:{}] rustc_version={}",
          crate_name,
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index a3e34ed..c7bb0df 100644
+index 02470135..ed83a857 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -25423,3 +25423,77 @@ fn only_x86_64_linux_keys_carry_no_host_mark() {
+@@ -27881,3 +27881,77 @@ fn only_x86_64_linux_keys_carry_no_host_mark() {
      .collect();
      assert_eq!(platform_keys.len(), 4);
  }

@@ -12,16 +12,12 @@ again, and the orphan and staging sweeps already guard their own removals.
 The backfills only rank entries for removal, so a sweep that may remove none
 (under the trigger, no age limit, not asked for) does not run them at all.
 ---
- crates/kache-store/src/store.rs |   3 +-
- src/daemon.rs                   | 129 ++++++++++++++++++++------------
- src/daemon/tests.rs             |  49 ++++++++++++
- 3 files changed, 131 insertions(+), 50 deletions(-)
 
 diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
-index cd1b875..412d157 100644
+index b8dbcb4f..066619db 100644
 --- a/crates/kache-store/src/store.rs
 +++ b/crates/kache-store/src/store.rs
-@@ -6674,7 +6674,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+@@ -7122,7 +7122,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
              {
                  let content_hash = compute_content_hash(&meta.files);
                  self.db.execute(
@@ -32,10 +28,10 @@ index cd1b875..412d157 100644
                  )?;
                  updated += 1;
 diff --git a/src/daemon.rs b/src/daemon.rs
-index cc82c17..e885e08 100644
+index 093512a6..fb615c33 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -2471,6 +2471,77 @@ const PERIODIC_GC_RETRIES: u32 = 6;
+@@ -2483,6 +2483,77 @@ const PERIODIC_GC_RETRIES: u32 = 6;
  /// daemon that swept finds its own next tick due.
  const PERIODIC_GC_MIN_GAP: Duration = Duration::from_secs(5 * 3600);
  
@@ -113,7 +109,7 @@ index cc82c17..e885e08 100644
  /// The file in a store's directory holding the unix time, in seconds, its
  /// last periodic sweep ended.
  const LAST_SWEEP_FILE: &str = "gc.swept";
-@@ -6949,6 +7020,14 @@ impl Daemon {
+@@ -6940,6 +7011,14 @@ impl Daemon {
          // so daemon lookups and uploads can still reach the main Store mutex.
          // SQLite and gc.lock continue to serialize the actual writes.
          let gc_store = Store::open(config)?;
@@ -128,7 +124,7 @@ index cc82c17..e885e08 100644
          let _gc_lock = match driver {
              GcDriver::Requested => gc_store.acquire_gc_lock()?,
              GcDriver::Periodic => match gc_store.try_gc_lock()? {
-@@ -6959,30 +7038,9 @@ impl Daemon {
+@@ -6950,30 +7029,9 @@ impl Daemon {
                  }
              },
          };
@@ -160,7 +156,7 @@ index cc82c17..e885e08 100644
                  match store.file_hash_cache().prune_cc_preprocess_memos() {
                      Ok((memos, inputs)) => tracing::debug!(memos, inputs, "gc: pruned C/C++ memos"),
                      Err(error) => tracing::warn!("gc: C/C++ memo pruning failed: {error}"),
-@@ -7075,42 +7133,15 @@ impl Daemon {
+@@ -7068,42 +7126,15 @@ impl Daemon {
                      0
                  };
  
@@ -204,10 +200,10 @@ index cc82c17..e885e08 100644
              })()?;
  
 diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
-index b34789c..352506b 100644
+index 2682ee35..a39f88e2 100644
 --- a/src/daemon/tests.rs
 +++ b/src/daemon/tests.rs
-@@ -3627,6 +3627,55 @@ fn a_store_is_swept_once_per_interval_whichever_daemon_asks() {
+@@ -3818,6 +3818,55 @@ fn a_store_is_swept_once_per_interval_whichever_daemon_asks() {
      assert!(!periodic_sweep_done(&config, now + PERIODIC_GC_MIN_GAP));
  }
  
@@ -263,6 +259,3 @@ index b34789c..352506b 100644
  #[test]
  fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
      let dir = tempfile::tempdir().unwrap();
--- 
-2.56.1
-

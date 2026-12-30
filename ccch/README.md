@@ -343,21 +343,28 @@ package compiles upstream's exact source with them and publishes the result as a
 | `kache/patches/` | The patches, applied in file name order. |
 | `.ci/release-build-kache.sh` | The release build: fetch, apply, compile, check. |
 
-The patches, re-based onto upstream v2.5.1 (the newest tag on 2026-12-23), which has taken none of them:
+The patches, on upstream v2.6.1 (30 December 2026). A number stays with its patch for good; the missing ones (0002 to 0007, 0010, 0020, 0021)
+are in upstream by now, there or in a form of its own:
 
-| Patch | What it changes | Upstream v2.5.1 |
+| Patch | What it changes | Upstream v2.6.1 |
 |---|---|---|
-| 0001 | Native-link tools are keyed by release identity, not by file bytes | Not taken. It keys a link driver named by `-C linker` by the driver's bytes (#1994), which stands beside this |
-| 0002 | A link driver's answer is never remembered past its environment | Not taken |
-| 0003 | An index on the blob sizes, for the size check after every upload (index generation 18) | Not taken. Its generation 17 is another change |
-| 0004 | A native link is keyed on the Nix cc wrapper's `NIX_LDFLAGS` | Not taken |
-| 0005 | Without credentials the S3 remote reads unsigned and skips every write | Not taken (also covers its separate pull-request bucket) |
-| 0006 | Skipped anonymous uploads are counted as skipped; `doctor` names the anonymity | Not taken |
-| 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | Not taken |
+| 0001 | Native-link tools are keyed by release identity, not by file bytes | Not taken |
 | 0008 | Clone across filesystems through `copy_file_range` (see `kache/patches/UPSTREAM-0008.md`) | Not taken |
 | 0009 | A version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper | Not taken |
-| 0010 | When the store deletes for size or free space, what is slow to rebuild is kept longer | Not taken (upstream has the value ranking only as a shadow comparison) |
 | 0011 | The release number and the `--version` marker | Ours |
+| 0012 | The pack for an upload is written without asking the file system for holes | Not taken |
+| 0013 | The own cgroup is found without reading every mount | Not taken |
+| 0014 | The prestage clean-up looks at the states without one lock for each | Not taken |
+| 0015 | One periodic sweep for each store, not one for each daemon | Not taken |
+| 0016 | A clean-up reads what may go before it takes `gc.lock` | Not taken |
+| 0017 | No shared daemon is started by a client whose AWS profile does not load | Not taken. The pause after a failed start is upstream's, the refusal is recorded there |
+| 0018 | Every host but x86_64 Linux marks its keys | Not taken |
+| 0019 | AArch64 rlibs built with `--target` from the registry are shared across hosts | Not taken |
+| 0022 | The time a clean-up may spend counts from the first removal | Not taken |
+
+What went, and what stands for it: 0002, a link driver's answer is remembered for each environment; 0003, the index on the blob sizes; 0004, `NIX_LDFLAGS`
+in the key; 0005 to 0007, reading without a login is now a setting of its own (`anonymous = true`), and none of our machines uses it: every one names a
+profile; 0010, what is slow to rebuild is kept longer; 0020 and 0021 came from upstream.
 
 ### Releases
 

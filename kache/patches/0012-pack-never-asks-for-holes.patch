@@ -14,11 +14,9 @@ holes the pack is byte for byte the same.
 Tests: a file with a hole is packed as an ordinary member; the pack of dense
 files equals the one the hole-asking builder writes.
 ---
- src/remote_layout.rs | 119 ++++++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 117 insertions(+), 2 deletions(-)
 
 diff --git a/src/remote_layout.rs b/src/remote_layout.rs
-index 461c40b..bb5a14d 100644
+index 5eae2072..68a735b7 100644
 --- a/src/remote_layout.rs
 +++ b/src/remote_layout.rs
 @@ -635,17 +635,32 @@ fn create_entry_pack_zstd_with_limit(

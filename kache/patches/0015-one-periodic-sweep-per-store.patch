@@ -13,15 +13,21 @@ there does nothing, unless a size sweep is due. A sweep that does not finish
 writes nothing, so it never holds back the next one. `kache gc` is not
 affected.
 ---
- src/daemon.rs       | 46 ++++++++++++++++++++++++++++++++++++++++++++-
- src/daemon/tests.rs | 40 ++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 84 insertions(+), 2 deletions(-)
 
 diff --git a/src/daemon.rs b/src/daemon.rs
-index a35bf90..cc82c17 100644
+index 5d07b101..093512a6 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -2465,6 +2465,46 @@ const PERIODIC_GC_RETRY: Duration = Duration::from_secs(600);
+@@ -41,7 +41,7 @@ use std::num::NonZeroU64;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock};
+-use std::time::{Duration, Instant};
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+ use tokio::sync::{Notify, RwLock};
+ 
+@@ -2477,6 +2477,46 @@ const PERIODIC_GC_RETRY: Duration = Duration::from_secs(600);
  /// How many times a periodic sweep asks again for the stores it found held,
  /// [`PERIODIC_GC_RETRY`] apart: an hour, well inside the six-hour interval.
  const PERIODIC_GC_RETRIES: u32 = 6;
@@ -68,7 +74,7 @@ index a35bf90..cc82c17 100644
  /// How often the daemon reads its resident memory to see whether a heap
  /// trim is due (`HeapTrimGate`): one small `/proc` read.
  #[cfg(all(target_os = "linux", target_env = "gnu"))]
-@@ -6877,9 +6917,13 @@ impl Daemon {
+@@ -6868,9 +6908,13 @@ impl Daemon {
                  tracing::info!(store = %path.display(), "periodic GC: skipping volume shard with no index");
                  continue;
              };
@@ -84,10 +90,10 @@ index a35bf90..cc82c17 100644
                      tracing::warn!(store = %path.display(), "periodic GC failed: {error:#}")
                  }
 diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
-index dfb7989..b34789c 100644
+index 56c7fa65..2682ee35 100644
 --- a/src/daemon/tests.rs
 +++ b/src/daemon/tests.rs
-@@ -3550,7 +3550,9 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+@@ -3741,7 +3741,9 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
          "the main sweep must prune the runtime marker"
      );
  
@@ -98,7 +104,7 @@ index dfb7989..b34789c 100644
      let shard_store = Store::open(&shard).unwrap();
      let shard_lock = stale_gc_key_lock(&shard);
      let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
-@@ -3569,6 +3571,7 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+@@ -3760,6 +3762,7 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
  
      // A held shard whose volume went away during the pause (its index gone)
      // is not opened again, which would create the store on the mount point.
@@ -106,7 +112,7 @@ index dfb7989..b34789c 100644
      stale_gc_key_lock(&shard);
      let held = std::cell::Cell::new(Some(shard_store.try_gc_lock().unwrap().expect("gc lock")));
      drop(shard_store);
-@@ -3590,6 +3593,40 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
+@@ -3781,6 +3784,40 @@ async fn a_periodic_sweep_asks_again_for_a_store_whose_gc_lock_was_held() {
      );
  }
  
@@ -147,7 +153,7 @@ index dfb7989..b34789c 100644
  #[test]
  fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
      let dir = tempfile::tempdir().unwrap();
-@@ -3613,6 +3650,7 @@ fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
+@@ -3804,6 +3841,7 @@ fn periodic_gc_opens_the_main_store_but_leaves_an_empty_shard_alone() {
  
      let store = Store::open(&daemon.config).unwrap();
      let _lock = store.try_gc_lock().unwrap().unwrap();
@@ -155,6 +161,3 @@ index dfb7989..b34789c 100644
      assert_eq!(
          daemon.periodic_gc(None).as_slice(),
          std::slice::from_ref(&daemon.config.cache_dir)
--- 
-2.56.1
-

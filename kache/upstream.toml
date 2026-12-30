@@ -3,5 +3,5 @@
 # compiles the result. Moving to a newer upstream release changes these three lines and kache/pyproject.toml together
 # and re-bases the patches.
 repository = "https://github.com/kunobi-ninja/kache"
-tag = "v2.5.1"
-commit = "e3ea9d69554f50b679c3409ddc0f51c2d8a10a52"
+tag = "v2.6.1"
+commit = "ffef3f179c62b7c335b8907b4944e6d26f48f00f"

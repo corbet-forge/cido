@@ -22,8 +22,9 @@ Not fixed upstream as of f5352a4 (29 December 2026, after v2.6.1); the file is
 the same there, so the patch fits v2.6.1 as well.
 
 ---
+
 diff --git a/src/disk_recovery.rs b/src/disk_recovery.rs
-index c96855a..97fbcb4 100644
+index c96855a5..97fbcb41 100644
 --- a/src/disk_recovery.rs
 +++ b/src/disk_recovery.rs
 @@ -46,8 +46,40 @@ fn below_floor(floor: u64, usage: Option<VolumeUsage>) -> bool {

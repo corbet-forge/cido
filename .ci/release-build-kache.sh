@@ -13,7 +13,7 @@ root=$(git rev-parse --show-toplevel)
 # shellcheck source=kache-source.sh
 . "$root/.ci/kache-source.sh"
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
-# The release number is upstream's major.minor plus our patch counter (2.5.2 = upstream 2.5.1, the pinned tag, with patches);
+# The release number is upstream's major.minor plus our patch counter (2.6.2 = upstream 2.6.1, the pinned tag, with patches);
 # upstream publishes third digits of its own (v2.3.1, v2.5.1), so the number alone does not say which
 # base it is on; the marker in --version names the base and the patch count.
 upstream_base=${tag#v}
@@ -87,27 +87,20 @@ for target in "${apple_targets[@]}"; do
 done
 
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0010 and 0012 .. 0020 in file name order; 0011 only sets the release number, 0021 and 0022 add no string; the fleet's own check of the deployed binary looks for the first three).
+# (in file name order; 0011 only sets the release number, 0022 adds no string). The second mark is upstream's own: it stands where our patch 0002 stood.
 markers=(
   "rust-lld/rustc"
-  "linux-crt-placements-v3"
-  "idx_blobs_size"
-  "nix_ldflags.v1"
-  "reading unsigned, remote writes will be skipped"
-  "anonymous here and on the daemon"
-  "upload skipped in-process:"
+  "linux-crt-placements-v4"
   "file changed size while it was copied"
   "version query: running the compiler directly"
-  "size pressure ranks by rebuild time saved per byte"
   "to v3 pack (dense, no hole query)"
   "cgroup not at its own path under"
   "prestage: states looked at under their lock"
   "periodic GC: swept not long ago"
   "gc: nothing may be removed, the index is not read through"
-  "cannot be loaded from this environment"
+  "not starting the daemon, it could sign no request"
   "host.v1:"
   "cross_shared.v1:"
-  "more uploads wanted than intents written"
 )
 # Linux files carry every mark; the FreeBSD and macOS builds leave Linux-only code out, so they are held by the version line above.
 for target in "${targets[@]}"; do

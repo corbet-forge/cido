@@ -13,11 +13,9 @@ there, which one state of the directory shows for all of them. The lock is
 taken only for a state that looks removable, and the question is asked again
 under it. An unreadable state in a present target now stays until it expires.
 ---
- src/prestage.rs | 88 ++++++++++++++++++++++++++++++++++++++++---------
- 1 file changed, 73 insertions(+), 15 deletions(-)
 
 diff --git a/src/prestage.rs b/src/prestage.rs
-index f8ed156..8ebe929 100644
+index f8ed1567..8ebe929b 100644
 --- a/src/prestage.rs
 +++ b/src/prestage.rs
 @@ -682,6 +682,20 @@ fn sweep_stale(directory: &Path, now: SystemTime) {
@@ -148,6 +146,3 @@ index f8ed156..8ebe929 100644
      #[test]
      fn pruning_removes_a_fresh_activity_after_its_target_disappears() {
          let dir = tempfile::tempdir().unwrap();
--- 
-2.56.1
-

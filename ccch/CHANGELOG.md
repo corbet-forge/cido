@@ -8,6 +8,10 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- kache `2.6.2`: upstream moves from 2.5.1 to 2.6.1, with 13 patches instead of 22 (nine are in upstream by now, see the README). The key version stays 35, but some
+  units are compiled once more, because upstream keys more of what a build reads. The store's index gets a newer generation (19); a 2.5.x beside it leaves that alone.
+  What changes for a build: values that `env!` compiles in no longer stand in a stored entry; `target-cpu=native` is keyed by the processor; a `.kache.toml` that belongs to
+  somebody else is ignored; a crate with sqlx macros is not cached while `DATABASE_URL` is set, unless `SQLX_OFFLINE=true`.
 - kache `2.5.7` (22 patches), patch 0022: below its free-space floor kache removes entries again. The five seconds a run may spend on removing were counted from before the store was read and ranked; on a large store that alone took 209 s and 252 s, so every run ended with 0 entries removed and the disk ran full (2026-12-29). The time now counts from the first removal, and removing may take as long as the ranking did.
   Keys and store are unchanged. kache's whole test suite now runs before each release (check `kache-suite`).
 - kache `2.5.6` (21 patches), patches 0020 and 0021, both unchanged from upstream v2.6.0, against clean-ups that stopped every build (archlxc 2026-12-29: `gc.lock` held for 25 minutes, 0 entries removed, no compiler ran for 19 of them):

@@ -52,12 +52,6 @@ KACHE_TEST_XDEV_DIRS="<dirA>:<dirB>" names two directories on different
 filesystems (try_reflink, and the restore byte counters through
 link_to_target). Without the variable they do nothing.
 ---
- crates/kache-fs/src/copy.rs                        | 282 ++++++++++-
- crates/kache-fs/src/lib.rs                         |   2 +
- crates/kache-fs/src/linux.rs                       |   9 +
- crates/kache-fs/src/xdev.rs                        | 526 +++++++++++++++++++++
- crates/kache-store/tests/cross_filesystem_clone.rs |  86 ++++
- 5 files changed, 893 insertions(+), 12 deletions(-)
 
 diff --git a/crates/kache-fs/src/copy.rs b/crates/kache-fs/src/copy.rs
 index 6569b426..514e0db9 100644
