@@ -108,6 +108,12 @@ pub struct Bucket {
     /// Anonymous GetObject/HeadObject (never List).
     #[serde(default)]
     pub anonymous_read: bool,
+    /// Its objects stay on this edge's disk: never uploaded, never looked for in the store.
+    #[serde(default)]
+    pub local: bool,
+    /// Another bucket a read goes on to when this one has nothing. Writes never do.
+    #[serde(default)]
+    pub also_read: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -260,6 +266,19 @@ impl Config {
                 }
             }
         }
+        for b in &self.buckets {
+            let Some(other) = &b.also_read else { continue };
+            // One step only, so no read can go round in circles; and only to what everybody may read, so that nobody
+            // gets through this bucket what they may not have from that one.
+            match self.bucket(other) {
+                Some(o) if o.name != b.name && o.also_read.is_none() && o.anonymous_read => {}
+                _ => bail!(
+                    "bucket {}: also_read must name another bucket with anonymous_read and no also_read of its own, not {}",
+                    b.name,
+                    other
+                ),
+            }
+        }
         for c in &self.credentials {
             for name in c.read.iter().chain(c.write.iter()) {
                 if self.bucket(name).is_none() {
@@ -405,6 +424,26 @@ anonymous_read = true
         );
         let cfg: Config = toml::from_str(&text).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn also_read_is_one_step_to_a_bucket_everybody_may_read() {
+        let try_it = |more: &str| {
+            let cfg: Config = toml::from_str(&format!("{}{more}", base())).unwrap();
+            cfg.validate()
+        };
+        let rooms = |also: &str| {
+            format!(
+                "\n[[bucket]]\nname = \"rooms\"\nprefix = \"kache/rooms/\"\nclass = \"build-ci\"\nlocal = true\nalso_read = \"{also}\"\n"
+            )
+        };
+        try_it(&rooms("kache-trusted")).unwrap();
+        assert!(try_it(&rooms("rooms")).is_err());
+        assert!(try_it(&rooms("nowhere")).is_err());
+        let closed = "\n[[bucket]]\nname = \"closed\"\nprefix = \"closed/\"\nclass = \"nix\"\n";
+        assert!(try_it(&format!("{}{closed}", rooms("closed"))).is_err());
+        let chain = "\n[[bucket]]\nname = \"second\"\nprefix = \"second/\"\nclass = \"nix\"\nanonymous_read = true\nalso_read = \"kache-trusted\"\n";
+        assert!(try_it(&format!("{}{chain}", rooms("second"))).is_err());
     }
 
     #[test]

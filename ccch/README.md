@@ -83,6 +83,10 @@ also gets read access to it. A wrong access key, a bad signature, a malformed he
 return `InvalidAccessKeyId`, `SignatureDoesNotMatch`, `AuthorizationHeaderMalformed` and
 `RequestTimeTooSkewed` respectively.
 
+**A shelf for builders that are not trusted writers.** A bucket with `local = true` and `also_read = "<shared bucket>"`: they read
+everything the shared cache holds and hand their own results to each other, but nothing they build enters the shared cache, so
+nobody who reads only that one ever gets it. It costs no upload, and the shelf empties by itself in the play like the rest.
+
 For `aws-chunked` bodies the request's seed signature is verified; the per-chunk signatures are not.
 A `PUT` checks `x-amz-decoded-content-length`, `x-amz-content-sha256` (when it is a hex digest) and
 `Content-MD5` when present.
@@ -164,6 +168,8 @@ The configuration is one TOML file. Unknown keys are rejected.
 | `bucket.prefix` | string | required | Store key prefix, ending in `/`, not starting with `/` or `_ccch`; prefixes must not overlap. |
 | `bucket.class` | string | required | `publication`, `build-trusted`, `build-ci`, `nix` or `pull-through`. |
 | `bucket.anonymous_read` | bool | `false` | Allow anonymous `GET`/`HEAD` of this bucket's objects (never `List`). |
+| `bucket.local` | bool | `false` | Its objects stay on this edge's disk: never uploaded, never looked for in the store. |
+| `bucket.also_read` | string | none | A read this bucket cannot answer goes on to that one: another bucket with `anonymous_read` and without an `also_read` of its own. Writes never do. |
 | `[[credential]]` | array of tables | `[]` | Client key pairs. |
 | `credential.file` | path | required | AWS shared-credentials file (first profile). |
 | `credential.read` | array of strings | `[]` | Buckets this key may read; each must be a declared bucket. |

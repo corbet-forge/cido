@@ -8,6 +8,9 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- `ccch` `0.1.3`: `bucket.local` (its objects stay on this edge's disk) and `bucket.also_read` (a read this bucket cannot answer goes on to another one). Together
+  a shelf on which builders that may only read the shared cache hand their results to each other. Without the two settings nothing changes.
+
 - kache `2.6.2`: upstream moves from 2.5.1 to 2.6.1, with 13 patches instead of 22 (nine are in upstream by now, see the README). The key version stays 35, but some
   units are compiled once more, because upstream keys more of what a build reads. The store's index gets a newer generation (19); a 2.5.x beside it leaves that alone.
   What changes for a build: values that `env!` compiles in no longer stand in a stored entry; `target-cpu=native` is keyed by the processor; a `.kache.toml` that belongs to

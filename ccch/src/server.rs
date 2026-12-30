@@ -400,27 +400,29 @@ async fn get_object(
     head: bool,
     headers: &[(String, String)],
 ) -> Result<Response<Body>> {
-    let skey = format!("{}{}", bucket.prefix, key);
-    let obj = match edge.store.get(bucket.class, &skey)? {
-        Some(o) => {
-            edge.metrics.add("ccch_hits_total", 1.0);
-            o
-        }
-        None => match fetch(edge, bucket, &skey).await? {
-            Some(o) => o,
-            None => {
-                return Ok(s3_error(
-                    StatusCode::NOT_FOUND,
-                    "NoSuchKey",
-                    "no such key",
-                    key,
-                ));
-            }
-        },
+    let mut found = lookup(edge, bucket, key).await?;
+    if found.is_none()
+        && let Some(other) = bucket.also_read.as_ref().and_then(|n| edge.cfg.bucket(n))
+    {
+        found = lookup(edge, other, key).await?;
+    }
+    let Some((obj, skey)) = found else {
+        return Ok(s3_error(
+            StatusCode::NOT_FOUND,
+            "NoSuchKey",
+            "no such key",
+            key,
+        ));
     };
-    let now = crate::now_unix();
     store::touch(&obj.path);
-    edge.reads.record(&skey, now);
+    // The reports tell the sweeper what of the store is still used; what stays here is not in the store.
+    if edge
+        .cfg
+        .bucket_of_store_key(&skey)
+        .is_some_and(|b| !b.local)
+    {
+        edge.reads.record(&skey, crate::now_unix());
+    }
     let size = obj.meta.size;
     let (status, start, len) = match parse_range(hget(headers, "range"), size) {
         Some(Err(())) => {
@@ -473,6 +475,19 @@ async fn get_object(
         );
     }
     Ok(r)
+}
+
+/// One bucket's object and its store key: from the disk, else from the store, unless the bucket stays on this disk.
+async fn lookup(edge: &Arc<Edge>, bucket: &Bucket, key: &str) -> Result<Option<(Object, String)>> {
+    let skey = format!("{}{}", bucket.prefix, key);
+    if let Some(o) = edge.store.get(bucket.class, &skey)? {
+        edge.metrics.add("ccch_hits_total", 1.0);
+        return Ok(Some((o, skey)));
+    }
+    if bucket.local {
+        return Ok(None);
+    }
+    Ok(fetch(edge, bucket, &skey).await?.map(|o| (o, skey)))
 }
 
 /// A miss: fetch from the store once; concurrent misses of the same key wait for it. A store
@@ -715,7 +730,7 @@ fn commit_and_spool(
         written: crate::now_unix(),
     };
     edge.store.commit(bucket.class, &rec.path, &meta)?;
-    if edge.cfg.uploads.enabled {
+    if edge.cfg.uploads.enabled && !bucket.local {
         edge.spool.enqueue(&edge.store, skey, bucket.class)?;
     }
     edge.metrics.add("ccch_puts_total", 1.0);
@@ -1088,6 +1103,119 @@ anonymous_read = true
         let median = times[times.len() / 2];
         eprintln!("median time of a 20 kB answer: {median:?}");
         assert!(median.as_millis() < 20, "median {median:?}");
+    }
+
+    /// The shelf: reads go on to the shared bucket, writes stay, and the shared bucket never shows them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shelf_reads_the_shared_bucket_and_keeps_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let key_file = d.path().join("rooms.ini");
+        std::fs::write(
+            &key_file,
+            "[default]\naws_access_key_id = rooms\naws_secret_access_key = open\n",
+        )
+        .unwrap();
+        let cfg: Arc<Config> = Arc::new(
+            toml::from_str(&format!(
+                r#"
+edge_id = "test"
+listen = ["{addr}"]
+store_dir = "{root}/store"
+spool_dir = "{root}/spool"
+[backend]
+endpoint = "http://127.0.0.1:9"
+region = "r"
+bucket = "b"
+credentials_file = "unused"
+[barrier]
+relative = 0.05
+absolute_gib = 100.0
+[[bucket]]
+name = "shared"
+prefix = "shared/"
+class = "build-trusted"
+anonymous_read = true
+[[bucket]]
+name = "rooms"
+prefix = "rooms/"
+class = "build-ci"
+local = true
+also_read = "shared"
+[[credential]]
+file = "{key}"
+write = ["rooms"]
+"#,
+                root = d.path().display(),
+                key = key_file.display()
+            ))
+            .unwrap(),
+        );
+        cfg.validate().unwrap();
+        let store = Store::open_root(&cfg.store_dir).unwrap();
+        let tmp = d.path().join("object");
+        std::fs::write(&tmp, b"from srv").unwrap();
+        let meta = store::Meta {
+            key: "shared/a".into(),
+            size: 8,
+            etag: "x".into(),
+            content_type: None,
+            sha256: None,
+            written: crate::now_unix(),
+        };
+        store.commit(Class::BuildTrusted, &tmp, &meta).unwrap();
+        let kp = |a: &str| KeyPair {
+            access_key: a.into(),
+            secret_key: "open".into(),
+        };
+        let spool = Arc::new(Spool::open(&cfg.spool_dir, &store).unwrap());
+        let edge = Edge::new(
+            cfg.clone(),
+            store.clone(),
+            Backend::new("http://127.0.0.1:9", "r", "b", kp("a")).unwrap(),
+            spool.clone(),
+            Arc::new(ReadLog::open("test", &cfg.spool_dir).unwrap()),
+            Arc::new(Metrics::new(None)),
+        )
+        .unwrap();
+        tokio::spawn(serve(Arc::new(edge)));
+        let rooms = Backend::new(&format!("http://{addr}"), "r", "rooms", kp("rooms")).unwrap();
+        let shared = rooms.for_bucket("shared");
+        for _ in 0..500 {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // what srv built is there for a room
+        assert_eq!(rooms.get_bytes("a").await.unwrap().unwrap(), b"from srv");
+        // what a room built is there for the next one, waits for no upload, and is not in the shared bucket
+        rooms
+            .put_bytes("b", b"from a room".to_vec(), None)
+            .await
+            .unwrap();
+        assert_eq!(rooms.get_bytes("b").await.unwrap().unwrap(), b"from a room");
+        assert_eq!(spool.pending_count(), 0);
+        assert!(
+            store
+                .get(Class::BuildTrusted, "shared/b")
+                .unwrap()
+                .is_none()
+        );
+        // a room may not write into the shared bucket (the store behind this edge does not answer, so a read of `b` there is a miss)
+        assert!(shared.put_bytes("c", b"no".to_vec(), None).await.is_err());
+        assert!(
+            store
+                .get(Class::BuildTrusted, "shared/c")
+                .unwrap()
+                .is_none()
+        );
+        assert!(rooms.get_bytes("nowhere").await.unwrap().is_none());
     }
 
     #[test]
