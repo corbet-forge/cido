@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:00:00 +0100
+Subject: [PATCH] index repair: counts alone are set right without reading every
+ entry
+
+When the machine looks quiet for a minute the daemon repairs its blob index. It
+did so by reading the meta.json of every entry while it held the write lock of
+the index. On a store of 696,317 entries that took 343 to 599 seconds, six times
+in one morning (31 December 2026), and every build that wanted to record a
+result in that time got "database is locked". Each of the six runs found the
+same: 9 to 286 reference counts off by one, no mapping missing, no blob without
+an owner.
+
+A count follows from the mappings (entry_blobs), which are in the index itself.
+When only counts are off, the wrong rows are now looked up without the lock and
+set right in one short transaction, each judged again under the lock so that a
+build's change in between is kept. 27 rows took 8 ms.
+
+The repair from metadata stays for everything else: a blob nobody counts, a
+missing mapping, and an entry written before there were mappings, whose
+references are counted and listed nowhere.
+
+Not explained: why counts drift upwards at all. Not fixed upstream as of 1038940
+(31 December 2026, after v2.6.1).
+
+---
+
+diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
+index 066619db1ed75124b7e235b9b604d2185e9803f1..ee34679eedbebd385b7a23f903a35cdb0fa24b8a 100644
+--- a/crates/kache-store/src/store.rs
++++ b/crates/kache-store/src/store.rs
+@@ -4644,6 +4644,67 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+         Ok(crate::blob_refcount_drift(&self.db)?)
+     }
+ 
++    /// Set the refcounts that disagree with their mappings to what the
++    /// mappings hold, and touch nothing else. Returns how many rows changed.
++    ///
++    /// The rebuild below reads every committed `meta.json` under the write
++    /// lock: ten minutes on a store of 700,000 entries, during which no build
++    /// can record a result. When only counts are off, the mappings already say
++    /// what is right. The rows are found without the lock (the join reads both
++    /// tables whole) and each one is judged again under it, so a count that a
++    /// build moved in between is taken as it is then, never as it was read.
++    ///
++    /// `None` when the mappings cannot be trusted alone: an entry with files
++    /// has no mapping (written before there were any). Its references are
++    /// counted and nowhere listed; lowering the count to the mappings would
++    /// let the next removal unlink a blob it still serves from. Only the
++    /// rebuild from metadata can judge such a store.
++    pub fn settle_blob_refcounts(&self) -> Result<Option<usize>> {
++        self.refuse_write("settle blob refcounts")?;
++        let off: Vec<String> = self
++            .db
++            .prepare(
++                "SELECT b.hash FROM blobs b
++                 JOIN (SELECT hash, SUM(refs) AS refs FROM entry_blobs GROUP BY hash) m
++                     ON m.hash = b.hash
++                 WHERE b.refcount <> m.refs",
++            )?
++            .query_map([], |row| row.get(0))?
++            .collect::<rusqlite::Result<_>>()?;
++        if self.has_unmapped_entry()? {
++            return Ok(None);
++        }
++        let tx =
++            rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
++        let mut settled = 0;
++        {
++            let mut set = tx.prepare(
++                "UPDATE blobs SET refcount = (SELECT SUM(refs) FROM entry_blobs WHERE hash = ?1)
++                 WHERE hash = ?1
++                   AND refcount <> (SELECT SUM(refs) FROM entry_blobs WHERE hash = ?1)",
++            )?;
++            for hash in &off {
++                settled += set.execute(params![hash])?;
++            }
++        }
++        tx.commit()?;
++        Ok(Some(settled))
++    }
++
++    /// Whether an entry with bytes maps to no blob at all. An entry without
++    /// files has nothing to map.
++    fn has_unmapped_entry(&self) -> Result<bool> {
++        Ok(self.db.query_row(
++            "SELECT EXISTS (
++                 SELECT 1 FROM entries e
++                 WHERE e.size > 0
++                   AND NOT EXISTS (SELECT 1 FROM entry_blobs m WHERE m.cache_key = e.cache_key)
++             )",
++            [],
++            |row| row.get(0),
++        )?)
++    }
++
+     /// Rebuild only the derived blob graph from committed entry metadata.
+     /// Physical orphan reclamation deliberately happens after this transaction
+     /// through [`Self::sweep_orphan_blobs`], never while SQL can roll back.
+diff --git a/crates/kache-store/src/store/tests.rs b/crates/kache-store/src/store/tests.rs
+index 6b82fa138609b1d03754fc254990fdb9a9b18569..4d88f15455773b8800292a12edaa837b8131f3dd 100644
+--- a/crates/kache-store/src/store/tests.rs
++++ b/crates/kache-store/src/store/tests.rs
+@@ -16711,6 +16711,103 @@ fn blob_refcount_drift_reads_the_store_without_the_write_lock() {
+     assert_eq!(crate::blob_refcount_drift(&ro).unwrap(), expected);
+ }
+ 
++/// Two entries sharing one blob, for the settling tests.
++fn store_with_a_shared_blob(dir: &Path) -> (Store, String) {
++    let store = Store::open(&test_config(dir)).unwrap();
++    for key in ["settle_a", "settle_b"] {
++        let output = dir.join(format!("{key}.rlib"));
++        fs::write(&output, b"settled shared blob").unwrap();
++        store
++            .put(
++                key,
++                "settlelib",
++                &["lib".to_string()],
++                &[],
++                "host",
++                "dev",
++                &[(output, format!("lib{key}.rlib"))],
++                "",
++                "",
++            )
++            .unwrap();
++    }
++    let hash = store.get("settle_a").unwrap().unwrap().files[0]
++        .hash
++        .clone();
++    (store, hash)
++}
++
++#[test]
++fn settling_corrects_counts_from_their_mappings_without_metadata() {
++    let dir = tempfile::tempdir().unwrap();
++    let (store, hash) = store_with_a_shared_blob(dir.path());
++    assert_eq!(store.settle_blob_refcounts().unwrap(), Some(0));
++    // Unreadable metadata would stop a rebuild; settling never opens it.
++    fs::write(store.entry_dir("settle_b").join("meta.json"), b"{").unwrap();
++    for wrong in [3, 1, 0] {
++        store
++            .db
++            .execute(
++                "UPDATE blobs SET refcount = ?2 WHERE hash = ?1",
++                params![hash, wrong],
++            )
++            .unwrap();
++        assert_eq!(store.settle_blob_refcounts().unwrap(), Some(1));
++        assert!(store.blob_refcount_drift().unwrap().is_clean());
++    }
++    let count: i64 = store
++        .db
++        .query_row(
++            "SELECT refcount FROM blobs WHERE hash = ?1",
++            params![hash],
++            |row| row.get(0),
++        )
++        .unwrap();
++    assert_eq!(count, 2);
++}
++
++#[test]
++fn settling_leaves_a_store_with_an_unmapped_entry_to_the_rebuild() {
++    let dir = tempfile::tempdir().unwrap();
++    let (store, hash) = store_with_a_shared_blob(dir.path());
++    // As written before there were mappings: counted, and nowhere listed.
++    store
++        .db
++        .execute("DELETE FROM entry_blobs WHERE cache_key = 'settle_b'", [])
++        .unwrap();
++    assert_eq!(store.settle_blob_refcounts().unwrap(), None);
++    let count: i64 = store
++        .db
++        .query_row(
++            "SELECT refcount FROM blobs WHERE hash = ?1",
++            params![hash],
++            |row| row.get(0),
++        )
++        .unwrap();
++    assert_eq!(count, 2, "the reference of the unmapped entry stays");
++}
++
++#[test]
++fn settling_waits_for_no_writer_that_holds_the_index() {
++    let dir = tempfile::tempdir().unwrap();
++    let (store, hash) = store_with_a_shared_blob(dir.path());
++    store
++        .db
++        .execute(
++            "UPDATE blobs SET refcount = 9 WHERE hash = ?1",
++            params![hash],
++        )
++        .unwrap();
++    store.db.pragma_update(None, "busy_timeout", 0).unwrap();
++    let writer = Connection::open(store.config.index_db_path()).unwrap();
++    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
++    assert!(is_sqlite_contention(
++        &store.settle_blob_refcounts().unwrap_err()
++    ));
++    writer.execute_batch("ROLLBACK").unwrap();
++    assert_eq!(store.settle_blob_refcounts().unwrap(), Some(1));
++}
++
+ /// Generated stores for the size sweep. The examples above each pin one
+ /// rule; this checks them together against a model of the walk.
+ mod size_sweep_properties {
+diff --git a/src/blob_heal.rs b/src/blob_heal.rs
+index e6bd471e8488550f0467194e5efeebd568ea1d2e..cc39acac3ea506f9511257a99e3ec90d288ebab2 100644
+--- a/src/blob_heal.rs
++++ b/src/blob_heal.rs
+@@ -149,6 +149,12 @@ pub(crate) fn is_index_busy(error: &anyhow::Error) -> bool {
+ pub(crate) enum Outcome {
+     NotNeeded,
+     Skipped(SkipReason),
++    /// Only counts were off, and they follow from the mappings: set right in
++    /// one short transaction, without the metadata scan.
++    Settled {
++        counts: usize,
++        elapsed: Duration,
++    },
+     /// Another connection held the index; nothing was changed.
+     IndexBusy,
+     Healed {
+@@ -174,6 +180,10 @@ impl Outcome {
+         match self {
+             Outcome::NotNeeded => "blob index heal not needed".to_string(),
+             Outcome::Skipped(reason) => format!("blob index heal deferred: {}", reason.label()),
++            Outcome::Settled { counts, elapsed } => format!(
++                "blob index settled in {} ms: {counts} refcounts followed their mappings",
++                elapsed.as_millis()
++            ),
+             Outcome::IndexBusy => "blob index heal found the index busy; will retry".to_string(),
+             Outcome::Healed {
+                 probe,
+@@ -221,7 +231,9 @@ impl Outcome {
+     fn is_noteworthy(&self) -> bool {
+         matches!(
+             self,
+-            Outcome::Healed { .. } | Outcome::Skipped(SkipReason::TooManyEntries)
++            Outcome::Healed { .. }
++                | Outcome::Settled { .. }
++                | Outcome::Skipped(SkipReason::TooManyEntries)
+         )
+     }
+ }
+@@ -276,6 +288,22 @@ fn attempt(config: &Config, trigger: Trigger<'_>, now: u64) -> anyhow::Result<Ou
+         .file_hash_cache()
+         .db()
+         .pragma_update(None, "busy_timeout", 0)?;
++    // Counts alone need no metadata, and no minutes under the write lock.
++    if probe.unowned == 0 && probe.unindexed == 0 {
++        match store.settle_blob_refcounts() {
++            Ok(Some(counts)) => {
++                clear_state(cache_dir);
++                return Ok(Outcome::Settled {
++                    counts,
++                    elapsed: started.elapsed(),
++                });
++            }
++            // Mappings are missing: only the metadata knows.
++            Ok(None) => {}
++            Err(error) if is_index_busy(&error) => return Ok(Outcome::IndexBusy),
++            Err(error) => return Err(error),
++        }
++    }
+     // An entry whose metadata or blobs no longer check out would make a
+     // strict rebuild refuse the whole store on every retry. A lookup evicts
+     // such an entry anyway, so the rebuild drops it.
+@@ -768,6 +796,60 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    #[cfg(unix)]
++    fn counts_alone_are_settled_without_the_metadata() {
++        let dir = tempfile::tempdir().unwrap();
++        let drifted = drifted_store(dir.path());
++        let store = Store::open(&drifted.config).unwrap();
++        // Only the shared blob's count stays wrong.
++        store
++            .file_hash_cache()
++            .db()
++            .execute(
++                "DELETE FROM blobs WHERE hash <> ?1",
++                rusqlite::params![drifted.shared],
++            )
++            .unwrap();
++        // Metadata nobody can read: the rebuild would drop this entry.
++        let meta = drifted.config.store_dir().join("heal_b").join("meta.json");
++        std::fs::write(&meta, b"{").unwrap();
++        record_failure(&drifted.config.cache_dir, NOW - 21_600, "an old failure");
++
++        let clock = RequestClock::idle();
++        let outcome = attempt(&drifted.config, Trigger::Periodic(&clock), NOW).unwrap();
++        assert!(
++            matches!(outcome, Outcome::Settled { counts: 1, .. }),
++            "{outcome:?}"
++        );
++        assert!(outcome.is_noteworthy() && !outcome.is_refusal());
++        assert!(outcome.describe().contains("1 refcounts followed"));
++        assert_eq!(refcount(&drifted.config, &drifted.shared), 2);
++        assert_eq!(probe(&drifted.config), BlobRefcountDrift::default());
++        assert!(meta.exists(), "no entry was judged");
++        assert!(!state_path(&drifted.config.cache_dir).exists());
++    }
++
++    #[test]
++    #[cfg(unix)]
++    fn counts_beside_an_unmapped_entry_take_the_whole_repair() {
++        let dir = tempfile::tempdir().unwrap();
++        let drifted = drifted_store(dir.path());
++        Store::open(&drifted.config)
++            .unwrap()
++            .file_hash_cache()
++            .db()
++            .execute_batch(
++                "DELETE FROM blobs WHERE refcount = 3;
++                 DELETE FROM entry_blobs WHERE cache_key = 'heal_b';",
++            )
++            .unwrap();
++        let clock = RequestClock::idle();
++        let outcome = attempt(&drifted.config, Trigger::Periodic(&clock), NOW).unwrap();
++        assert!(matches!(outcome, Outcome::Healed { .. }), "{outcome:?}");
++        assert_eq!(refcount(&drifted.config, &drifted.shared), 2);
++    }
++
+     #[test]
+     #[cfg(unix)]
+     fn held_permit_defers_the_heal_however_long_it_lasts() {

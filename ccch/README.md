@@ -367,6 +367,7 @@ are in upstream by now, there or in a form of its own:
 | 0018 | Every host but x86_64 Linux marks its keys | Not taken |
 | 0019 | AArch64 rlibs built with `--target` from the registry are shared across hosts | Not taken |
 | 0022 | The time a clean-up may spend counts from the first removal | Not taken |
+| 0023 | The index repair sets wrong reference counts right without reading every entry under the write lock | Not taken |
 
 What went, and what stands for it: 0002, a link driver's answer is remembered for each environment; 0003, the index on the blob sizes; 0004, `NIX_LDFLAGS`
 in the key; 0005 to 0007, reading without a login is now a setting of its own (`anonymous = true`), and none of our machines uses it: every one names a

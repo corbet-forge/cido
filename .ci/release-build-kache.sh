@@ -13,7 +13,7 @@ root=$(git rev-parse --show-toplevel)
 # shellcheck source=kache-source.sh
 . "$root/.ci/kache-source.sh"
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
-# The release number is upstream's major.minor plus our patch counter (2.6.2 = upstream 2.6.1, the pinned tag, with patches);
+# The release number is upstream's major.minor plus our patch counter (2.6.3 = upstream 2.6.1, the pinned tag, with patches);
 # upstream publishes third digits of its own (v2.3.1, v2.5.1), so the number alone does not say which
 # base it is on; the marker in --version names the base and the patch count.
 upstream_base=${tag#v}
@@ -101,6 +101,7 @@ markers=(
   "not starting the daemon, it could sign no request"
   "host.v1:"
   "cross_shared.v1:"
+  "refcounts followed their mappings"
 )
 # Linux files carry every mark; the FreeBSD and macOS builds leave Linux-only code out, so they are held by the version line above.
 for target in "${targets[@]}"; do
