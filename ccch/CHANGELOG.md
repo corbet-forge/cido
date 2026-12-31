@@ -2,6 +2,14 @@
 
 Releases are per product, tagged `<product>-v<version>`.
 
+## ccch 0.1.4 (2026-12-31)
+
+- The store sweeper keeps what saves the most compile time: fading uses x compile time / size, instead of the last use. Reports and the
+  summary have a new format; the old ones are still read. **Update the sweeper before the edges:** an older sweeper cannot read the new reports.
+- The edge reads a pack's compile time and target from its first member and reports them.
+- A sweep of a full store no longer walks the whole list once per removed piece.
+- Each sweep leaves the figure of the day before per edge: compile time saved, and lost because a removed piece was asked for again.
+
 ## ccch 0.1.1
 
 - ccch edge: `TCP_NODELAY` on accepted connections. A small object on a kept connection was answered after about 41 ms (loopback; the body waited for the client's delayed acknowledgement), now in under a millisecond.

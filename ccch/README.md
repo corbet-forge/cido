@@ -26,8 +26,9 @@ binary runs the edge server (`serve`), one round of the disk play (`play`) and t
 |---|---|
 | Barrier | A file system keeps free the lower of a relative share and an absolute size: `min(relative × total, absolute_gib × GiB)` (`[barrier]`, e.g. 5 % / 100 GiB). |
 | Last use, edge | `max(atime, mtime)` of the object file; every hit sets its atime. |
-| Last use, store | The latest of the object's write time in the store and every edge's reported read. Edges ship `_ccch/reads/<edge>/<YYYY-MM-DD>.tsv.gz`; the sweeper merges them with the `_ccch/lastuse.tsv.gz` summary. |
-| Effective age | Time since last use × class factor: `build-trusted` ×1, `nix` ×1, `build-ci` ×2, `pull-through` ×4, `publication` ×8. |
+| Last use, store | The latest of the object's write time in the store and every edge's reported read. It decides only the grace time. Edges ship `_ccch/reads/<edge>/<YYYY-MM-DD>.tsv.gz` (per key: last use, reads of the day, compile time, target); the sweeper merges them into its summary `_ccch/lastuse.tsv.gz`. |
+| Worth, store | `(uses + expected uses) x compile time / size`, lowest first. A manifest and its pack are one piece. **Uses** fade: what a read counts for halves every `half_life_days`. **Expected uses** are for a piece nobody has read yet: the average of the pieces of the same component and target, drawn towards the average of all while there are few, fading with the piece's age. The **compile time** stands in `meta.json`, the first member of a pack; the edge reads it as the pack passes. Where it is unknown (sccache has none), the median per byte of the class counts. |
+| Class factor | The worth is divided by it: `build-trusted` 1, `nix` 1, `build-ci` 2, `pull-through` 4, `publication` 8. On an edge's own disk the time since the last use is multiplied by it instead; there is no worth there. |
 | Pins | The newest 2 groups per publication are never evicted. Nix data is never deleted by the store sweeper. |
 | Edge order | 1) not pending and unused for at least 24 h; 2) not pending and younger; 3) pending uploads (the only copy) last. Highest effective age first within each stage; pinned groups never. |
 | Store order | Highest effective age first, down to `hysteresis` below the budget. Nothing used within `grace_hours` is evicted unless the store is over budget (fixed mode) or the allowance is at risk (shrinking mode). A kache entry goes as a pair (manifest and pack share one group), manifest first. |
@@ -51,9 +52,21 @@ binary runs the edge server (`serve`), one round of the disk play (`play`) and t
 
 `fixed_tib` together with any of the three shrinking keys is refused as ambiguous. A run evicts by
 age only when the store is over budget; if an edge named in `[sweep] edges` has no report newer than
-`report_stale_hours` and the store is not at risk, nothing is evicted by age that run. Deleted keys
+`report_stale_hours` and the store is not at risk, nothing is evicted that run. Deleted keys
 are recorded in `_ccch/sweeps/<YYYY-MM-DD>-<unix>.tsv.gz`, and the last-use summary is rewritten to
 the keys that still exist.
+
+### The daily figure
+
+Every sweep first works out what the store did the day before, per edge, and leaves it in `_ccch/figures/<YYYY-MM-DD>.tsv`:
+
+- **Saved**: every read of a kache pack x its compile time. What kache finds in the store on the job's own disk never reaches an edge
+  and is not counted. sccache objects carry no compile time; their reads are counted apart.
+- **Lost**: the compile time of pieces an edge was asked for after a sweep had removed them, within 30 days. An edge writes down what it
+  did not have (`_ccch/misses/<edge>/<YYYY-MM-DD>.tsv.gz`, the format of the read reports); the sweeper compares that with its own lists
+  in `_ccch/sweeps/`, whose third column is the compile time in milliseconds (0: unknown).
+
+If much is lost, the rule for what stays, or its half-life, is wrong.
 
 ## S3 endpoint
 
@@ -185,6 +198,7 @@ The configuration is one TOML file. Unknown keys are rejected.
 | `sweep.barrier` | table | required | Barrier for the store budget, same shape as `[barrier]`. |
 | `sweep.edges` | array of strings | `[]` | Edges whose read reports must be fresh before eviction by age. |
 | `sweep.report_stale_hours` | integer | `48` | A report older than this makes its edge stale. |
+| `sweep.half_life_days` | float | `7.0` | What a read counts for halves in this time. |
 | `sweep.grace_hours` | integer | `24` | Nothing used within this window is evicted unless the store is at risk. |
 | `sweep.hysteresis` | float | `0.02` | Evict this fraction below the budget. |
 | `sweep.protect_prefixes` | array of strings | `[]` | Key prefixes the sweeper never deletes. |
@@ -296,6 +310,8 @@ edge server, the play and the sweep publish these series:
 | `ccch_store_allowance_at_risk` | sweep | 1 when the allowance is at risk. |
 | `ccch_sweep_stale_edges` | sweep | Number of edges with a late report. |
 | `ccch_sweep_evicted_bytes` | sweep | Bytes deleted by this run. |
+| `ccch_day_saved_seconds{edge}`, `ccch_day_lost_seconds{edge}` | sweep | The daily figure, for the day before. |
+| `ccch_day_reads_unknown{edge}`, `ccch_day_lost_unknown{edge}` | sweep | Reads and lost pieces whose compile time nobody knows. |
 | `ccch_sweep_timestamp_seconds` | sweep | Start of the run. |
 | `ccch_sweep_end_timestamp_seconds` | sweep | End of the run. |
 
@@ -311,7 +327,8 @@ The crate `ccch` is both a library and the `ccch` binary.
 | `creds` | `KeyPair`, `read_key_pair`, `parse_key_pair` (AWS shared-credentials, first profile) |
 | `metrics` | `Metrics`: named values rendered in Prometheus text format and written atomically |
 | `play` | `Candidate`, `plan`, `round`, `run`, `fs_space`, `store_candidates`, `foreign_candidates`, `GRACE_SECS` (24 h), `HYSTERESIS` (0.02) |
-| `readlog` | `ReadLog`, `encode`, `decode`, `date_of`, `STORE_PREFIX` (`_ccch/reads/`) |
+| `readlog` | `ReadLog`, `encode`, `decode`, `date_of`, `STORE_PREFIX` (`_ccch/reads/`), `MISSES_PREFIX` (`_ccch/misses/`) |
+| `figure` | `run`, `Figure`, `FIGURES_PREFIX` (`_ccch/figures/`) |
 | `seed` | `Seeded`, `from_dir`, `from_s3` |
 | `server` | `Edge`, `handle`, `serve`, `decode_aws_chunked` |
 | `sigv4` | SigV4 signing and verification, `MAX_SKEW_SECS` (15 min) |

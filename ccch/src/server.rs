@@ -14,7 +14,7 @@ use crate::backend::{Backend, base64};
 use crate::config::{Bucket, Config};
 use crate::creds::read_key_pair;
 use crate::metrics::Metrics;
-use crate::readlog::ReadLog;
+use crate::readlog::{self, ReadLog};
 use crate::sigv4::{self, VerifyError};
 use crate::spool::Spool;
 use crate::store::{self, Meta, Object, Store};
@@ -52,11 +52,17 @@ pub struct Edge {
     pub backend: Backend,
     pub spool: Arc<Spool>,
     pub reads: Arc<ReadLog>,
+    /// What was asked for and is not in the store: the sweeper compares it with what it removed (`figure.rs`).
+    pub misses: Arc<ReadLog>,
     pub metrics: Arc<Metrics>,
     clients: HashMap<String, Client>,
     inflight: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pack_inspect_slots: Arc<tokio::sync::Semaphore>,
     mpu_dir: PathBuf,
 }
+
+/// Bounds concurrent background pack head inspections so a burst never clogs the blocking pool.
+const PACK_INSPECT_CONCURRENCY: usize = 16;
 
 impl Edge {
     pub fn new(
@@ -99,17 +105,28 @@ impl Edge {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
+        let misses = Arc::new(ReadLog::open_misses(&cfg.edge_id, &cfg.spool_dir)?);
         Ok(Edge {
             cfg,
             store,
             backend,
             spool,
             reads,
+            misses,
             metrics,
             clients,
             inflight: Default::default(),
+            pack_inspect_slots: Arc::new(tokio::sync::Semaphore::new(PACK_INSPECT_CONCURRENCY)),
             mpu_dir,
         })
+    }
+
+    #[cfg(test)]
+    async fn wait_pack_inspections(&self) {
+        let _ = self
+            .pack_inspect_slots
+            .acquire_many(PACK_INSPECT_CONCURRENCY as u32)
+            .await;
     }
 }
 
@@ -393,6 +410,32 @@ fn file_body(path: &Path, start: u64, len: u64) -> Result<Body> {
     Ok(StreamBody::new(stream).boxed_unsync())
 }
 
+/// Schedules a background read of a kache v3 pack's head (`<= 256 KB`) to learn `compile_time_ms`
+/// and `target`. Never holds back the HTTP answer and never fails a request.
+fn spawn_pack_inspect(edge: &Edge, skey: &str, path: PathBuf, size: u64, force: bool) {
+    if !readlog::is_pack_key(skey) || size == 0 {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let Ok(permit) = edge.pack_inspect_slots.clone().try_acquire_owned() else {
+        return;
+    };
+    let now = crate::now_unix();
+    if !edge.reads.begin_pack_inspect(skey, now, force) {
+        return;
+    }
+    let reads = edge.reads.clone();
+    let key = skey.to_string();
+    handle.spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(meta) = readlog::pack_meta_from_pack_file(&path, size) {
+            reads.record_pack_meta(&key, now, &meta);
+        }
+    });
+}
+
 async fn get_object(
     edge: &Arc<Edge>,
     bucket: &Bucket,
@@ -422,6 +465,7 @@ async fn get_object(
         .is_some_and(|b| !b.local)
     {
         edge.reads.record(&skey, crate::now_unix());
+        spawn_pack_inspect(edge, &skey, obj.path.clone(), obj.meta.size, false);
     }
     let size = obj.meta.size;
     let (status, start, len) = match parse_range(hget(headers, "range"), size) {
@@ -520,6 +564,9 @@ async fn fetch(edge: &Arc<Edge>, bucket: &Bucket, skey: &str) -> Result<Option<O
                     written: crate::now_unix(),
                 };
                 let path = edge.store.commit(bucket.class, &tmp, &meta)?;
+                if !bucket.local {
+                    spawn_pack_inspect(edge, skey, path.clone(), meta.size, true);
+                }
                 edge.metrics.add("ccch_misses_filled_total", 1.0);
                 edge.metrics.add("ccch_fetched_bytes_total", f.size as f64);
                 Ok(Some(Object { path, meta }))
@@ -527,6 +574,7 @@ async fn fetch(edge: &Arc<Edge>, bucket: &Bucket, skey: &str) -> Result<Option<O
             Ok(None) => {
                 let _ = std::fs::remove_file(&tmp);
                 edge.metrics.add("ccch_misses_total", 1.0);
+                edge.misses.record(skey, crate::now_unix());
                 Ok(None)
             }
             Err(e) => {
@@ -729,7 +777,10 @@ fn commit_and_spool(
         sha256: Some(hex::encode(rec.sha256)),
         written: crate::now_unix(),
     };
-    edge.store.commit(bucket.class, &rec.path, &meta)?;
+    let dest = edge.store.commit(bucket.class, &rec.path, &meta)?;
+    if !bucket.local {
+        spawn_pack_inspect(edge, skey, dest, rec.size, true);
+    }
     if edge.cfg.uploads.enabled && !bucket.local {
         edge.spool.enqueue(&edge.store, skey, bucket.class)?;
     }
@@ -1255,5 +1306,265 @@ write = ["rooms"]
                 ("partNumber".into(), "3".into())
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edge_learns_compile_time_ms_from_packs_not_manifests() {
+        use crate::readlog::test_packs::make_pack;
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+
+        let d = tempfile::tempdir().unwrap();
+
+        // Mock upstream store serving one pack on a miss.
+        let store_skey = "kache/trusted/artifacts/v3/packs/serde/from-store.tar.zst";
+        let store_pack = make_pack(&[
+            (
+                "meta.json",
+                br#"{"compile_time_ms": 5555, "target": "aarch64-unknown-linux-gnu"}"#,
+            ),
+            ("libserde.rlib", b"from-store"),
+        ]);
+        let store_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let store_addr = store_listener.local_addr().unwrap().to_string();
+        let store_pack_c = store_pack.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = store_listener.accept().await else {
+                    break;
+                };
+                let store_pack_c = store_pack_c.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let store_pack_c = store_pack_c.clone();
+                        async move {
+                            let want_path = format!("/b/{store_skey}");
+                            if req.uri().path() == want_path {
+                                let mut r = Response::new(full(store_pack_c));
+                                *r.status_mut() = StatusCode::OK;
+                                r.headers_mut()
+                                    .insert(header::ETAG, HeaderValue::from_static("\"storetag\""));
+                                Ok::<_, std::convert::Infallible>(r)
+                            } else {
+                                let mut r = Response::new(empty());
+                                *r.status_mut() = StatusCode::NOT_FOUND;
+                                Ok(r)
+                            }
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let key_file = d.path().join("w.ini");
+        std::fs::write(
+            &key_file,
+            "[default]\naws_access_key_id = w\naws_secret_access_key = s\n",
+        )
+        .unwrap();
+        let cfg: Arc<Config> = Arc::new(
+            toml::from_str(&format!(
+                r#"
+edge_id = "test"
+listen = ["{addr}"]
+store_dir = "{root}/store"
+spool_dir = "{root}/spool"
+[backend]
+endpoint = "http://{store_addr}"
+region = "r"
+bucket = "b"
+credentials_file = "unused"
+[barrier]
+relative = 0.05
+absolute_gib = 100.0
+[uploads]
+enabled = false
+[[bucket]]
+name = "kache"
+prefix = "kache/trusted/"
+class = "build-trusted"
+anonymous_read = true
+[[credential]]
+file = "{key}"
+write = ["kache"]
+"#,
+                root = d.path().display(),
+                key = key_file.display()
+            ))
+            .unwrap(),
+        );
+        let store = Store::open_root(&cfg.store_dir).unwrap();
+        // Pre-populate a pack on disk (as if written on an earlier day) to test learning on disk hit.
+        let disk_skey = "kache/trusted/artifacts/v3/packs/serde/from-disk.tar.zst";
+        let disk_pack = make_pack(&[
+            (
+                "meta.json",
+                br#"{"compile_time_ms": 7777, "target": "wasm32-unknown-unknown"}"#,
+            ),
+            ("libserde.rlib", b"from-disk"),
+        ]);
+        let tmp = d.path().join("pre");
+        std::fs::write(&tmp, &disk_pack).unwrap();
+        store
+            .commit(
+                Class::BuildTrusted,
+                &tmp,
+                &store::Meta {
+                    key: disk_skey.into(),
+                    size: disk_pack.len() as u64,
+                    etag: "e".into(),
+                    content_type: Some("application/zstd".into()),
+                    sha256: None,
+                    written: crate::now_unix(),
+                },
+            )
+            .unwrap();
+
+        let kp = KeyPair {
+            access_key: "w".into(),
+            secret_key: "s".into(),
+        };
+        let reads = Arc::new(ReadLog::open("test", &cfg.spool_dir).unwrap());
+        let edge = Arc::new(
+            Edge::new(
+                cfg.clone(),
+                store.clone(),
+                Backend::new(&format!("http://{store_addr}"), "r", "b", kp.clone()).unwrap(),
+                Arc::new(Spool::open(&cfg.spool_dir, &store).unwrap()),
+                reads.clone(),
+                Arc::new(Metrics::new(None)),
+            )
+            .unwrap(),
+        );
+        tokio::spawn(serve(edge.clone()));
+        for _ in 0..500 {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let client = Backend::new(&format!("http://{addr}"), "r", "kache", kp).unwrap();
+
+        // Write a real pack, a truncated pack, a non-zstd pack, and a wrong-first-member pack.
+        let written_pack = make_pack(&[
+            (
+                "meta.json",
+                br#"{"compile_time_ms": 4321, "target": "x86_64-unknown-linux-gnu"}"#,
+            ),
+            ("libserde.rlib", b"written-body"),
+        ]);
+        let cut_pack = written_pack[..written_pack.len() / 2].to_vec();
+        let wrong_order_pack = make_pack(&[
+            ("libserde.rlib", b"first"),
+            ("meta.json", br#"{"compile_time_ms": 8888}"#),
+        ]);
+        client
+            .put_bytes(
+                "artifacts/v3/packs/serde/written.tar.zst",
+                written_pack,
+                Some("application/zstd"),
+            )
+            .await
+            .unwrap();
+        client
+            .put_bytes(
+                "artifacts/v3/packs/serde/cut.tar.zst",
+                cut_pack,
+                Some("application/zstd"),
+            )
+            .await
+            .unwrap();
+        client
+            .put_bytes(
+                "artifacts/v3/packs/serde/not-zstd.tar.zst",
+                b"not a zstd pack at all".to_vec(),
+                Some("application/zstd"),
+            )
+            .await
+            .unwrap();
+        client
+            .put_bytes(
+                "artifacts/v3/packs/serde/wrong-order.tar.zst",
+                wrong_order_pack,
+                Some("application/zstd"),
+            )
+            .await
+            .unwrap();
+
+        // A manifest containing compile_time_ms/target must be ignored (metadata comes from packs only).
+        client
+            .put_bytes(
+                "artifacts/v3/manifests/serde/written.json",
+                br#"{"compile_time_ms": 9999, "target": "x86_64-unknown-linux-gnu"}"#.to_vec(),
+                Some("application/json"),
+            )
+            .await
+            .unwrap();
+
+        // Fetch a pack from the store on a cache miss.
+        assert_eq!(
+            client
+                .get_bytes("artifacts/v3/packs/serde/from-store.tar.zst")
+                .await
+                .unwrap()
+                .unwrap(),
+            store_pack
+        );
+
+        // Read the pre-populated disk pack twice: learned once, counted twice.
+        assert_eq!(
+            client
+                .get_bytes("artifacts/v3/packs/serde/from-disk.tar.zst")
+                .await
+                .unwrap()
+                .unwrap(),
+            disk_pack
+        );
+        assert_eq!(
+            client
+                .get_bytes("artifacts/v3/packs/serde/from-disk.tar.zst")
+                .await
+                .unwrap()
+                .unwrap(),
+            disk_pack
+        );
+
+        edge.wait_pack_inspections().await;
+        reads.flush().unwrap();
+        let today = crate::readlog::date_of(crate::now_unix());
+        let data =
+            std::fs::read(cfg.spool_dir.join("reads").join(format!("{today}.tsv.gz"))).unwrap();
+        let map: HashMap<String, crate::readlog::Entry> =
+            crate::readlog::decode(&data).unwrap().into_iter().collect();
+
+        let w = &map["kache/trusted/artifacts/v3/packs/serde/written.tar.zst"];
+        assert_eq!(w.compile_ms, 4321);
+        assert_eq!(w.target, "x86_64-unknown-linux-gnu");
+        assert_eq!(w.reads, 0);
+
+        let f = &map[store_skey];
+        assert_eq!(f.compile_ms, 5555);
+        assert_eq!(f.target, "aarch64-unknown-linux-gnu");
+        assert_eq!(f.reads, 1);
+
+        let r = &map[disk_skey];
+        assert_eq!(r.compile_ms, 7777);
+        assert_eq!(r.target, "wasm32-unknown-unknown");
+        assert_eq!(r.reads, 2);
+
+        assert!(!map.contains_key("kache/trusted/artifacts/v3/packs/serde/cut.tar.zst"));
+        assert!(!map.contains_key("kache/trusted/artifacts/v3/packs/serde/not-zstd.tar.zst"));
+        assert!(!map.contains_key("kache/trusted/artifacts/v3/packs/serde/wrong-order.tar.zst"));
+        assert!(!map.contains_key("kache/trusted/artifacts/v3/manifests/serde/written.json"));
     }
 }

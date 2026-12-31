@@ -156,6 +156,28 @@ pub fn parse_complete_parts(xml: &str) -> Result<Vec<(u32, String)>> {
     Ok(parts)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteError {
+    pub key: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Per-key `<Error>` entries from an S3 DeleteObjects answer.
+pub fn parse_delete_errors(xml: &str) -> Result<Vec<DeleteError>> {
+    let mut out = Vec::new();
+    for r in records(xml, "Error")? {
+        if let Some(key) = r.get("Key").cloned() {
+            out.push(DeleteError {
+                key,
+                code: r.get("Code").cloned().unwrap_or_default(),
+                message: r.get("Message").cloned().unwrap_or_default(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub fn delete_objects_body(keys: &[String]) -> String {
     let mut s =
         String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Delete><Quiet>true</Quiet>");
@@ -215,5 +237,23 @@ mod tests {
     #[test]
     fn escapes_error() {
         assert!(error("NoSuchKey", "a<b", "/x&y").contains("a&lt;b"));
+    }
+
+    #[test]
+    fn parses_delete_errors() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Deleted><Key>ok.bin</Key></Deleted>
+  <Error><Key>a/b&amp;c</Key><Code>AccessDenied</Code><Message>denied</Message></Error>
+</DeleteResult>"#;
+        let errs = parse_delete_errors(xml).unwrap();
+        assert_eq!(
+            errs,
+            vec![DeleteError {
+                key: "a/b&c".into(),
+                code: "AccessDenied".into(),
+                message: "denied".into(),
+            }]
+        );
     }
 }

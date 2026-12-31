@@ -147,6 +147,7 @@ async fn serve(config: PathBuf) -> Result<()> {
         reads.clone(),
         p.metrics.clone(),
     )?);
+    let misses = edge.misses.clone();
     if p.cfg.uploads.enabled {
         tokio::spawn(p.spool.clone().run(
             p.store.clone(),
@@ -162,12 +163,14 @@ async fn serve(config: PathBuf) -> Result<()> {
         p.metrics.clone(),
     ));
     {
-        let (reads, backend) = (reads.clone(), p.backend.clone());
+        let (reads, misses, backend) = (reads.clone(), misses.clone(), p.backend.clone());
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
-                if let Err(e) = reads.ship(&backend).await {
-                    tracing::warn!("shipping read reports failed: {e:#}");
+                for log in [&reads, &misses] {
+                    if let Err(e) = log.ship(&backend).await {
+                        tracing::warn!("shipping read reports failed: {e:#}");
+                    }
                 }
             }
         });
@@ -187,6 +190,7 @@ async fn serve(config: PathBuf) -> Result<()> {
         _ = shutdown_signal() => { tracing::info!("stopping"); }
     }
     reads.flush()?;
+    misses.flush()?;
     p.metrics.write();
     Ok(())
 }

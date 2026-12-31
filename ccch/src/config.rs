@@ -171,7 +171,12 @@ pub struct SweepConfig {
     /// Key prefixes the sweeper never deletes (besides `_ccch/` and non-sweepable classes).
     #[serde(default)]
     pub protect_prefixes: Vec<String>,
+    /// Days for a piece's use count and unread prior to halve.
+    #[serde(default = "default_half_life_days")]
+    pub half_life_days: f64,
 }
+
+pub const DEFAULT_HALF_LIFE_DAYS: f64 = 7.0;
 
 fn default_stale_hours() -> i64 {
     48
@@ -181,6 +186,9 @@ fn default_grace_hours() -> i64 {
 }
 fn default_hysteresis() -> f64 {
     0.02
+}
+fn default_half_life_days() -> f64 {
+    DEFAULT_HALF_LIFE_DAYS
 }
 
 /// How the sweeper sizes the store bucket's budget.
@@ -309,6 +317,9 @@ impl Config {
         }
         if let Some(sc) = &self.sweep {
             sc.mode()?;
+            if !sc.half_life_days.is_finite() || sc.half_life_days <= 0.0 {
+                bail!("[sweep] half_life_days must be positive");
+            }
         }
         if !(0.0..=1.0).contains(&self.barrier.relative) || self.barrier.absolute_gib < 0.0 {
             bail!("barrier: relative must be within 0..1 and absolute_gib non-negative");
@@ -414,6 +425,12 @@ anonymous_read = true
         assert!(ok("allowance_tib = 3.0").is_err());
         assert!(ok("").is_err());
         assert!(ok("fixed_tib = 0").is_err());
+        assert!(ok("fixed_tib = 0.5\nhalf_life_days = 0").is_err());
+        assert!(ok("fixed_tib = 0.5\nhalf_life_days = -3").is_err());
+        let cfg: Config =
+            toml::from_str(&format!("{}\n[sweep]\nfixed_tib = 0.5\n{BAR}\n", base())).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.sweep.unwrap().half_life_days, DEFAULT_HALF_LIFE_DAYS);
     }
 
     #[test]

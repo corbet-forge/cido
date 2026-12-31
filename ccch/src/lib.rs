@@ -10,6 +10,7 @@ pub mod backend;
 pub mod class;
 pub mod config;
 pub mod creds;
+pub mod figure;
 pub mod metrics;
 pub mod play;
 pub mod readlog;

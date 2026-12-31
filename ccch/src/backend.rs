@@ -440,10 +440,31 @@ impl Backend {
             .collect())
     }
 
-    /// Deletes up to 1000 keys in one request; returns the keys the store reported as failed.
-    pub async fn delete_many(&self, keys: &[String]) -> Result<Vec<String>> {
+    /// Deletes one object. Missing objects (404) count as deleted.
+    pub async fn delete_object(&self, key: &str) -> Result<()> {
+        let resp = self
+            .send(
+                reqwest::Method::DELETE,
+                &self.object_path(key),
+                "",
+                &[],
+                None,
+            )
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Self::expect_ok(resp, "DeleteObject").await?;
+        Ok(())
+    }
+
+    /// Sends one S3 DeleteObjects request (up to 1000 keys).
+    pub async fn delete_many_once(&self, keys: &[String]) -> Result<BulkDeleteOutcome> {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BulkDeleteOutcome::Done(Vec::new()));
+        }
+        if keys.len() > MAX_DELETE_KEYS {
+            bail!("DeleteObjects accepts at most {MAX_DELETE_KEYS} keys");
         }
         let body = crate::xml::delete_objects_body(keys).into_bytes();
         let md5 = base64(&Md5::digest(&body));
@@ -455,16 +476,113 @@ impl Backend {
             .send(
                 reqwest::Method::POST,
                 &format!("/{}", self.bucket),
-                "delete=",
+                "delete=", // with "=", the form MEGA S4 has taken since November
                 &extra,
                 Some(body),
             )
             .await?;
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::NOT_IMPLEMENTED
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::BAD_REQUEST
+        ) {
+            return Ok(BulkDeleteOutcome::Unsupported(status));
+        }
         let xml = Self::expect_ok(resp, "DeleteObjects").await?.text().await?;
-        Ok(crate::xml::records(&xml, "Error")?
-            .into_iter()
-            .filter_map(|r| r.get("Key").cloned())
-            .collect())
+        Ok(BulkDeleteOutcome::Done(crate::xml::parse_delete_errors(
+            &xml,
+        )?))
+    }
+
+    /// Returns a stateful batch deleter that falls back to single deletes on 501/405/400.
+    pub fn deleter(&self) -> BatchDeleter<'_> {
+        BatchDeleter::new(self)
+    }
+
+    /// Deletes keys in chunks of up to 1000, falling back to single deletes if bulk delete is refused.
+    pub async fn delete_many(&self, keys: &[String]) -> Result<Vec<String>> {
+        self.deleter().delete_batch(keys).await
+    }
+}
+
+/// Max keys per S3 DeleteObjects request.
+pub const MAX_DELETE_KEYS: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulkDeleteOutcome {
+    /// Bulk request succeeded; contains any per-key errors returned by the store.
+    Done(Vec<crate::xml::DeleteError>),
+    /// Store answered 501, 405 or 400 to bulk delete.
+    Unsupported(reqwest::StatusCode),
+}
+
+/// Deletes batches across one run; falls back to single deletes if the first bulk call gets 501/405/400.
+pub struct BatchDeleter<'a> {
+    backend: &'a Backend,
+    first_bulk: bool,
+    use_bulk: bool,
+}
+
+impl<'a> BatchDeleter<'a> {
+    pub fn new(backend: &'a Backend) -> Self {
+        BatchDeleter {
+            backend,
+            first_bulk: true,
+            use_bulk: true,
+        }
+    }
+
+    pub fn using_bulk(&self) -> bool {
+        self.use_bulk
+    }
+
+    /// Deletes `keys` (chunked at 1000) and returns keys that failed to delete.
+    pub async fn delete_batch(&mut self, keys: &[String]) -> Result<Vec<String>> {
+        let mut failed = Vec::new();
+        for chunk in keys.chunks(MAX_DELETE_KEYS) {
+            if self.use_bulk {
+                match self.backend.delete_many_once(chunk).await? {
+                    BulkDeleteOutcome::Done(errs) => {
+                        self.first_bulk = false;
+                        for e in errs {
+                            tracing::warn!(
+                                key = %e.key,
+                                code = %e.code,
+                                message = %e.message,
+                                "bulk delete refused key"
+                            );
+                            failed.push(e.key);
+                        }
+                    }
+                    BulkDeleteOutcome::Unsupported(status) if self.first_bulk => {
+                        tracing::warn!(
+                            %status,
+                            "bulk delete unsupported, falling back to single deletes"
+                        );
+                        self.first_bulk = false;
+                        self.use_bulk = false;
+                        self.delete_single_all(chunk, &mut failed).await;
+                    }
+                    BulkDeleteOutcome::Unsupported(status) => {
+                        bail!("DeleteObjects: HTTP {status}");
+                    }
+                }
+            } else {
+                self.delete_single_all(chunk, &mut failed).await;
+            }
+        }
+        Ok(failed)
+    }
+
+    async fn delete_single_all(&self, keys: &[String], failed: &mut Vec<String>) {
+        for k in keys {
+            if let Err(e) = self.backend.delete_object(k).await {
+                tracing::warn!(key = %k, "single delete failed: {e:#}");
+                failed.push(k.clone());
+            }
+        }
     }
 }
 
@@ -545,5 +663,197 @@ mod tests {
             "/cache/kache/trusted/a%20b"
         );
         assert!(Backend::new("ftp://x", "r", "c", kp).is_err());
+    }
+
+    async fn spawn_mock_s3(
+        handler: impl Fn(String, String, String, Vec<(String, String)>, Vec<u8>) -> (u16, String)
+        + Send
+        + Sync
+        + 'static,
+    ) -> String {
+        use bytes::Bytes;
+        use http_body_util::{BodyExt, Full};
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                        let handler = handler.clone();
+                        async move {
+                            let method = req.method().as_str().to_string();
+                            let path = req.uri().path().to_string();
+                            let query = req.uri().query().unwrap_or("").to_string();
+                            let headers: Vec<(String, String)> = req
+                                .headers()
+                                .iter()
+                                .map(|(k, v)| {
+                                    (
+                                        k.as_str().to_ascii_lowercase(),
+                                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                                    )
+                                })
+                                .collect();
+                            let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                            let (status, resp_body) = handler(method, path, query, headers, body);
+                            let mut r = Response::new(Full::new(Bytes::from(resp_body)));
+                            *r.status_mut() =
+                                StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                            Ok::<_, std::convert::Infallible>(r)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_signs_verifies_body_and_reports_refused_key() {
+        use std::sync::{Arc, Mutex};
+
+        let kp = KeyPair {
+            access_key: "test-ak".into(),
+            secret_key: "test-sk".into(),
+        };
+        type BulkCall = (String, String, String, Vec<String>);
+        let seen: Arc<Mutex<Vec<BulkCall>>> = Default::default();
+        let seen_c = seen.clone();
+        let sk = kp.secret_key.clone();
+        let ak = kp.access_key.clone();
+        let addr = spawn_mock_s3(move |method, path, query, headers, body| {
+            // Verify SigV4 signature and both body digests.
+            let verified = sigv4::verify(
+                &method,
+                &path,
+                &query,
+                &headers,
+                OffsetDateTime::now_utc(),
+                |k| (k == ak).then(|| sk.clone()),
+            );
+            assert_eq!(verified, Ok(ak.clone()));
+            let sha_hdr = headers
+                .iter()
+                .find(|(k, _)| k == "x-amz-content-sha256")
+                .map(|(_, v)| v.as_str())
+                .unwrap();
+            assert_eq!(sha_hdr, sha256_hex(&body));
+            let md5_hdr = headers
+                .iter()
+                .find(|(k, _)| k == "content-md5")
+                .map(|(_, v)| v.as_str())
+                .unwrap();
+            assert_eq!(md5_hdr, base64(&Md5::digest(&body)));
+
+            let xml = String::from_utf8(body).unwrap();
+            assert!(xml.contains("<Quiet>true</Quiet>"));
+            let keys: Vec<String> = crate::xml::records(&xml, "Object")
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.get("Key").cloned())
+                .collect();
+            seen_c.lock().unwrap().push((method, path, query, keys));
+            let resp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Error><Key>kache/trusted/b&amp;2</Key><Code>AccessDenied</Code><Message>no</Message></Error>
+</DeleteResult>"#;
+            (200, resp.to_string())
+        })
+        .await;
+
+        let backend = Backend::new(&format!("http://{addr}"), "us-east-1", "cache", kp).unwrap();
+        let keys = vec![
+            "kache/trusted/a".to_string(),
+            "kache/trusted/b&2".to_string(),
+            "kache/trusted/c".to_string(),
+        ];
+        let mut deleter = backend.deleter();
+        let failed = deleter.delete_batch(&keys).await.unwrap();
+        assert!(deleter.using_bulk());
+        assert_eq!(failed, vec!["kache/trusted/b&2".to_string()]);
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, "POST");
+        assert_eq!(log[0].1, "/cache");
+        assert_eq!(log[0].2, "delete=");
+        assert_eq!(log[0].3, keys);
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_falls_back_to_single_deletes_on_501() {
+        use std::sync::{Arc, Mutex};
+
+        let kp = KeyPair {
+            access_key: "test-ak".into(),
+            secret_key: "test-sk".into(),
+        };
+        let calls: Arc<Mutex<Vec<(String, String, String)>>> = Default::default();
+        let calls_c = calls.clone();
+        let sk = kp.secret_key.clone();
+        let ak = kp.access_key.clone();
+        let addr = spawn_mock_s3(move |method, path, query, headers, _body| {
+            let verified = sigv4::verify(
+                &method,
+                &path,
+                &query,
+                &headers,
+                OffsetDateTime::now_utc(),
+                |k| (k == ak).then(|| sk.clone()),
+            );
+            assert_eq!(verified, Ok(ak.clone()));
+            calls_c
+                .lock()
+                .unwrap()
+                .push((method.clone(), path.clone(), query.clone()));
+            if method == "POST" && query == "delete=" {
+                return (501, "<Error><Code>NotImplemented</Code></Error>".into());
+            }
+            if method == "DELETE" && path.ends_with("/refused") {
+                return (403, "<Error><Code>AccessDenied</Code></Error>".into());
+            }
+            (204, String::new())
+        })
+        .await;
+
+        let backend = Backend::new(&format!("http://{addr}"), "us-east-1", "cache", kp).unwrap();
+        let mut deleter = backend.deleter();
+        let f1 = deleter
+            .delete_batch(&["a".into(), "refused".into()])
+            .await
+            .unwrap();
+        assert!(!deleter.using_bulk());
+        assert_eq!(f1, vec!["refused".to_string()]);
+        // A second batch goes directly to single DELETE without trying POST ?delete again.
+        let f2 = deleter
+            .delete_batch(&["b".into(), "c".into()])
+            .await
+            .unwrap();
+        assert!(f2.is_empty());
+
+        let log = calls.lock().unwrap();
+        assert_eq!(
+            *log,
+            vec![
+                ("POST".into(), "/cache".into(), "delete=".into()),
+                ("DELETE".into(), "/cache/a".into(), "".into()),
+                ("DELETE".into(), "/cache/refused".into(), "".into()),
+                ("DELETE".into(), "/cache/b".into(), "".into()),
+                ("DELETE".into(), "/cache/c".into(), "".into()),
+            ]
+        );
     }
 }
