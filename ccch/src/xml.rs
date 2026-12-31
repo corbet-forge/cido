@@ -2,6 +2,7 @@
 
 use anyhow::{Result, anyhow};
 use quick_xml::Reader;
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use std::collections::HashMap;
 
@@ -54,14 +55,39 @@ pub fn complete_multipart(bucket: &str, key: &str, etag: &str) -> String {
     )
 }
 
+/// The text that one event of the reader stands for, if it stands for any.
+///
+/// The reader hands over `a &amp; b` as three events: the text `a `, the reference `amp` and the text ` b`.
+/// Whoever leaves the reference out loses a character of an object's name without any error, and the reader must
+/// not trim (`trim_text`): it would take the spaces beside the `&` as well. So the callers put the pieces together
+/// and trim the whole.
+fn piece(event: &Event<'_>) -> Result<Option<String>> {
+    match event {
+        Event::Text(t) => Ok(Some(
+            t.decode().map_err(|e| anyhow!("XML: {e}"))?.into_owned(),
+        )),
+        Event::GeneralRef(r) => {
+            if let Some(c) = r.resolve_char_ref().map_err(|e| anyhow!("XML: {e}"))? {
+                return Ok(Some(c.to_string()));
+            }
+            let name = r.decode().map_err(|e| anyhow!("XML: {e}"))?;
+            match resolve_predefined_entity(&name) {
+                Some(text) => Ok(Some(text.to_string())),
+                None => Err(anyhow!("XML: unknown entity &{name};")),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Every occurrence of `record` as a map of its direct child elements' text.
 pub fn records(xml: &str, record: &str) -> Result<Vec<HashMap<String, String>>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut out = Vec::new();
     let mut current: Option<HashMap<String, String>> = None;
     let mut depth_in_record = 0usize;
     let mut field: Option<String> = None;
+    let mut text = String::new();
     loop {
         match reader.read_event().map_err(|e| anyhow!("XML: {e}"))? {
             Event::Start(e) => {
@@ -70,6 +96,7 @@ pub fn records(xml: &str, record: &str) -> Result<Vec<HashMap<String, String>>> 
                     depth_in_record += 1;
                     if depth_in_record == 1 {
                         field = Some(name);
+                        text.clear();
                     }
                 } else if name == record {
                     current = Some(HashMap::new());
@@ -84,12 +111,12 @@ pub fn records(xml: &str, record: &str) -> Result<Vec<HashMap<String, String>>> 
                     cur.insert(name, String::new());
                 }
             }
-            Event::Text(t) => {
-                if let (Some(cur), Some(f)) = (current.as_mut(), field.as_ref())
+            event @ (Event::Text(_) | Event::GeneralRef(_)) => {
+                if field.is_some()
                     && depth_in_record == 1
+                    && let Some(more) = piece(&event)?
                 {
-                    let text = t.unescape().map_err(|e| anyhow!("XML: {e}"))?.into_owned();
-                    cur.entry(f.clone()).or_default().push_str(&text);
+                    text.push_str(&more);
                 }
             }
             Event::End(e) => {
@@ -99,8 +126,11 @@ pub fn records(xml: &str, record: &str) -> Result<Vec<HashMap<String, String>>> 
                         out.push(current.take().unwrap_or_default());
                     } else {
                         depth_in_record = depth_in_record.saturating_sub(1);
-                        if depth_in_record == 0 {
-                            field = None;
+                        if depth_in_record == 0
+                            && let (Some(cur), Some(f)) = (current.as_mut(), field.take())
+                            && !text.trim().is_empty()
+                        {
+                            cur.entry(f).or_default().push_str(text.trim());
                         }
                     }
                 }
@@ -115,7 +145,6 @@ pub fn records(xml: &str, record: &str) -> Result<Vec<HashMap<String, String>>> 
 /// The text of the first element called `tag` anywhere in the document.
 pub fn first_text(xml: &str, tag: &str) -> Result<Option<String>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut inside = false;
     let mut text = String::new();
     loop {
@@ -123,11 +152,13 @@ pub fn first_text(xml: &str, tag: &str) -> Result<Option<String>> {
             Event::Start(e) if e.local_name().as_ref() == tag.as_bytes() => {
                 inside = true;
             }
-            Event::Text(t) if inside => {
-                text.push_str(&t.unescape().map_err(|e| anyhow!("XML: {e}"))?);
+            event @ (Event::Text(_) | Event::GeneralRef(_)) if inside => {
+                if let Some(more) = piece(&event)? {
+                    text.push_str(&more);
+                }
             }
             Event::End(e) if inside && e.local_name().as_ref() == tag.as_bytes() => {
-                return Ok(Some(text));
+                return Ok(Some(text.trim().to_string()));
             }
             Event::Empty(e) if e.local_name().as_ref() == tag.as_bytes() => {
                 return Ok(Some(String::new()));
@@ -223,6 +254,30 @@ mod tests {
             first_text(xml, "IsTruncated").unwrap().as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn a_name_keeps_every_character_around_a_reference() {
+        let xml = "<L>\n  <Contents>\n    <Key> a &amp; b&#x20;&lt;c&gt; &#228;&quot; </Key>\n    <Owner>\n      <ID>x</ID>\n    </Owner>\n    <Size></Size>\n  </Contents>\n</L>";
+        let r = records(xml, "Contents").unwrap();
+        assert_eq!(r[0]["Key"], "a & b <c> \u{e4}\"");
+        // what holds only other elements, or nothing, is no field with a text
+        assert!(!r[0].contains_key("Owner") && !r[0].contains_key("Size"));
+        assert_eq!(
+            first_text(xml, "Key").unwrap().as_deref(),
+            Some("a & b <c> \u{e4}\"")
+        );
+        // an entity nobody knows is an error, never a shorter name
+        assert!(records("<C><Key>a&nope;b</Key></C>", "C").is_err());
+        assert!(first_text("<C><Key>a&nope;b</Key></C>", "Key").is_err());
+        // what this program writes it reads back
+        let keys = ["x & y".to_string(), "it's <\"q\">".to_string()];
+        let back: Vec<String> = records(&delete_objects_body(&keys), "Object")
+            .unwrap()
+            .into_iter()
+            .map(|r| r["Key"].clone())
+            .collect();
+        assert_eq!(back, keys);
     }
 
     #[test]

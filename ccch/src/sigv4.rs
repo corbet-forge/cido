@@ -1,7 +1,7 @@
 //! AWS Signature Version 4: verifying the edge's clients and signing the edge's own requests to the
 //! store. Header authentication only; presigned (query) authentication is refused by the server.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::percent_decode_str;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
